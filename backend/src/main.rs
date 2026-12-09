@@ -1,20 +1,23 @@
 mod catalog;
 mod config;
 mod plc;
+mod store;
 
 use axum::{
+    extract::rejection::JsonRejection,
     http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
-use catalog::{build_plc_catalog, VendorEntry};
-use config::{load_config_with_recovery, save_config_atomic, LoadConfigResult, PlcTestConfig};
+use catalog::{build_plc_catalog, find_candidate, ProtocolCandidate, VendorEntry};
+use config::{validate_tcp, validate_timeout, ConfigError, LoadConfigResult, PlcTestConfig};
 use plc::{
     modbus::{modbus_tcp_read, modbus_tcp_write_register},
     PlcReadResult,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use store::{load_config_with_recovery, save_config_atomic};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 
@@ -27,6 +30,43 @@ struct HealthResponse {
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
+}
+
+type ApiError = (StatusCode, Json<ErrorBody>);
+type Payload<T> = Result<Json<T>, JsonRejection>;
+
+fn error(status: StatusCode, cause: impl std::fmt::Display) -> ApiError {
+    (
+        status,
+        Json(ErrorBody {
+            error: cause.to_string(),
+        }),
+    )
+}
+
+fn input<T>(body: Payload<T>) -> Result<T, ApiError> {
+    body.map(|Json(value)| value)
+        .map_err(|e| error(e.status(), e.body_text()))
+}
+
+fn config_error(e: ConfigError) -> ApiError {
+    let status = match &e {
+        ConfigError::Busy => StatusCode::CONFLICT,
+        ConfigError::Io(err) if err.kind() == std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        ConfigError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    error(status, e)
+}
+
+#[derive(Deserialize)]
+struct Selection {
+    vendor: String,
+    series: String,
+    cpu: String,
+    module: String,
+    interface: String,
+    protocol: String,
 }
 
 #[derive(Deserialize)]
@@ -66,51 +106,62 @@ async fn get_catalog() -> Json<Vec<VendorEntry>> {
     Json(build_plc_catalog())
 }
 
-async fn handle_load_config(
-    Json(req): Json<LoadConfigRequest>,
-) -> Result<Json<LoadConfigResult>, (StatusCode, Json<ErrorBody>)> {
-    let path = PathBuf::from(&req.path);
-    load_config_with_recovery(&path).map(Json).map_err(|e| {
-        (
+async fn validate_selection(body: Payload<Selection>) -> Result<Json<ProtocolCandidate>, ApiError> {
+    let s = input(body)?;
+    find_candidate(
+        &s.vendor,
+        &s.series,
+        &s.cpu,
+        &s.module,
+        &s.interface,
+        &s.protocol,
+    )
+    .map(Json)
+    .ok_or_else(|| {
+        error(
             StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                error: e.to_string(),
-            }),
+            "카탈로그에 없는 장비·프로토콜 조합입니다.",
         )
     })
 }
 
-async fn handle_save_config(
-    Json(req): Json<SaveConfigRequest>,
-) -> Result<Json<SaveConfigResponse>, (StatusCode, Json<ErrorBody>)> {
-    let path = PathBuf::from(&req.path);
-    save_config_atomic(&path, &req.config)
-        .map(|()| {
-            Json(SaveConfigResponse {
-                saved_path: req.path,
-            })
-        })
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorBody {
-                    error: e.to_string(),
-                }),
-            )
-        })
+async fn validate_config(body: Payload<PlcTestConfig>) -> Result<Json<PlcTestConfig>, ApiError> {
+    input(body)?.normalized().map(Json).map_err(config_error)
 }
 
-async fn handle_test_read(
-    Json(cfg): Json<PlcTestConfig>,
-) -> Result<Json<PlcReadResult>, (StatusCode, Json<ErrorBody>)> {
-    if let Err(e) = cfg.validate() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                error: e.to_string(),
-            }),
-        ));
-    }
+// Keep synchronous file locks, fsync and directory operations off Tokio's I/O workers.
+async fn disk<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ConfigError> + Send + 'static,
+) -> Result<Json<T>, ApiError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map(Json)
+        .map_err(config_error)
+}
+
+async fn handle_load_config(
+    body: Payload<LoadConfigRequest>,
+) -> Result<Json<LoadConfigResult>, ApiError> {
+    let req = input(body)?;
+    disk(move || load_config_with_recovery(req.path.as_ref())).await
+}
+
+async fn handle_save_config(
+    body: Payload<SaveConfigRequest>,
+) -> Result<Json<SaveConfigResponse>, ApiError> {
+    let req = input(body)?;
+    disk(move || {
+        save_config_atomic(req.path.as_ref(), &req.config)?;
+        Ok(SaveConfigResponse {
+            saved_path: req.path,
+        })
+    })
+    .await
+}
+
+async fn handle_test_read(body: Payload<PlcTestConfig>) -> Result<Json<PlcReadResult>, ApiError> {
+    let cfg = input(body)?.normalized().map_err(config_error)?;
     if cfg.interface != "Ethernet" || cfg.protocol != "Modbus TCP" {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -134,7 +185,12 @@ async fn handle_test_read(
     Ok(Json(result))
 }
 
-async fn handle_test_write(Json(req): Json<WriteRegisterRequest>) -> Json<PlcReadResult> {
+async fn handle_test_write(
+    body: Payload<WriteRegisterRequest>,
+) -> Result<Json<PlcReadResult>, ApiError> {
+    let req = input(body)?;
+    validate_tcp(&req.host, req.port).map_err(config_error)?;
+    validate_timeout(req.timeout_ms).map_err(config_error)?;
     let result = modbus_tcp_write_register(
         &req.host,
         req.port,
@@ -144,7 +200,7 @@ async fn handle_test_write(Json(req): Json<WriteRegisterRequest>) -> Json<PlcRea
         req.value,
     )
     .await;
-    Json(result)
+    Ok(Json(result))
 }
 
 fn build_router() -> Router {
@@ -156,6 +212,8 @@ fn build_router() -> Router {
     let api = Router::new()
         .route("/api/health", get(health))
         .route("/api/catalog", get(get_catalog))
+        .route("/api/catalog/validate", post(validate_selection))
+        .route("/api/config/validate", post(validate_config))
         .route("/api/config/load", post(handle_load_config))
         .route("/api/config/save", post(handle_save_config))
         .route("/api/plc/test-read", post(handle_test_read))

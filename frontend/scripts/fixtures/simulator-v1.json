@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "name": "이전 시뮬레이터 프로필",
+  "vendor": "Simulator (내장/가상 PLC)",
+  "series": "Mock Modbus TCP Server",
+  "cpu_or_module": "scripts/mock_plc_server.py (127.0.0.1:5020)",
+  "interface": "Ethernet",
+  "protocol": "Modbus TCP",
+  "host": "127.0.0.1",
+  "port": 5020,
+  "unit_id": 1,
+  "timeout_ms": 2500,
+  "read_function": "holding_registers",
+  "address": 2,
+  "count": 3
+}

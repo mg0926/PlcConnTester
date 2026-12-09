@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolCandidate {
     pub interface: &'static str,
     pub protocol: &'static str,
@@ -10,10 +11,27 @@ pub struct ProtocolCandidate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleEntry {
+    pub module: &'static str,
+    pub candidates: Vec<ProtocolCandidate>,
+    // Actual v1 selector; not always the CPU or module name (e.g. "XGK + FEnet").
+    #[serde(skip)]
+    legacy_choice: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CpuEntry {
+    pub cpu: &'static str,
+    pub modules: Vec<ModuleEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeriesEntry {
     pub series: &'static str,
     pub modules_or_cpus: Vec<&'static str>,
     pub candidates: Vec<ProtocolCandidate>,
+    #[serde(default)]
+    pub cpus: Vec<CpuEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,17 +47,96 @@ const CONDITIONAL: &str = "조건부";
 const UNKNOWN: &str = "미확인";
 const TOOL: &str = "도구 연결";
 
-fn series(series: &'static str, modules_or_cpus: &[&'static str]) -> SeriesEntry {
-    SeriesEntry {
+const SIM_VENDOR: &str = "Simulator (내장/가상 PLC)";
+const SIM_SERIES: &str = "Mock Modbus TCP Server";
+const SIM_LEGACY: &str = "scripts/mock_plc_server.py (127.0.0.1:5020)";
+const SIM_MODULE: &str = "mock_plc_server.py";
+
+// Each reference row applies the same candidate set to its listed CPUs. Keep
+// the original v1 selector alongside the CPU so aliases do not require parsing
+// display names. An unspecified module is grouped by interface, not assumed
+// to be a built-in port or any particular manufacturer's hardware.
+struct SeriesSpec {
+    series: &'static str,
+    choices: Vec<(&'static str, &'static str)>, // (old selector, CPU or CPU family)
+    module: Option<&'static str>,
+    candidates: Vec<ProtocolCandidate>,
+}
+
+fn series(series: &'static str, cpus: &[&'static str]) -> SeriesSpec {
+    SeriesSpec {
         series,
-        modules_or_cpus: modules_or_cpus.to_vec(),
+        choices: cpus.iter().map(|&cpu| (cpu, cpu)).collect(),
+        module: None,
         candidates: Vec::new(),
     }
 }
 
-impl SeriesEntry {
-    // All choices apply to *each* item in modules_or_cpus. Split the entry when
-    // a module or evidence level differs: the JSON client selects by series.
+fn module_series(
+    series: &'static str,
+    module: &'static str,
+    choices: &[(&'static str, &'static str)],
+) -> SeriesSpec {
+    SeriesSpec {
+        series,
+        choices: choices.to_vec(),
+        module: Some(module),
+        candidates: Vec::new(),
+    }
+}
+
+fn unspecified_module(interface: &'static str) -> &'static str {
+    match interface {
+        ETH => "Ethernet 포트/모듈 (형번 미지정)",
+        SERIAL => "시리얼 포트/모듈 (형번 미지정)",
+        "RS-232" => "RS-232 포트/모듈 (형번 미지정)",
+        "MPI" => "MPI 포트/어댑터 (형번 미지정)",
+        "PROFIBUS" => "PROFIBUS 포트/어댑터 (형번 미지정)",
+        "Modbus Plus" => "Modbus Plus 포트/모듈 (형번 미지정)",
+        "USB" => "USB 포트 (형번 미지정)",
+        "Tlink" => "Tlink 포트/모듈 (형번 미지정)",
+        "CP (인터페이스 미확인)" => "CP (형번 미확인)",
+        UNKNOWN => "통신 포트/모듈 (인터페이스 미확인)",
+        other => other,
+    }
+}
+
+impl SeriesSpec {
+    fn via(mut self, module: &'static str) -> Self {
+        self.module = Some(module);
+        self
+    }
+
+    fn finish(self) -> SeriesEntry {
+        let mut cpus = Vec::new();
+        let mut modules_or_cpus = Vec::new();
+        for (legacy_choice, cpu) in self.choices {
+            modules_or_cpus.push(legacy_choice);
+            let mut modules: Vec<ModuleEntry> = Vec::new();
+            for candidate in &self.candidates {
+                let module = self
+                    .module
+                    .unwrap_or_else(|| unspecified_module(candidate.interface));
+                if let Some(entry) = modules.iter_mut().find(|m| m.module == module) {
+                    entry.candidates.push(candidate.clone());
+                } else {
+                    modules.push(ModuleEntry {
+                        module,
+                        candidates: vec![candidate.clone()],
+                        legacy_choice,
+                    });
+                }
+            }
+            cpus.push(CpuEntry { cpu, modules });
+        }
+        SeriesEntry {
+            series: self.series,
+            modules_or_cpus,
+            candidates: self.candidates,
+            cpus,
+        }
+    }
+
     fn with(
         mut self,
         status: &'static str,
@@ -71,20 +168,80 @@ impl SeriesEntry {
     }
 }
 
-fn vendor(vendor: &'static str, series_list: Vec<SeriesEntry>) -> VendorEntry {
+fn vendor(vendor: &'static str, series_list: Vec<SeriesSpec>) -> VendorEntry {
     VendorEntry {
         vendor,
-        series_list,
+        series_list: series_list.into_iter().map(SeriesSpec::finish).collect(),
     }
+}
+
+fn catalog_series(vendor: &str, series: &str) -> Option<(&'static str, &'static SeriesEntry)> {
+    static CATALOG: OnceLock<Vec<VendorEntry>> = OnceLock::new();
+    let v = CATALOG
+        .get_or_init(build_plc_catalog)
+        .iter()
+        .find(|v| v.vendor == vendor)?;
+    Some((v.vendor, v.series_list.iter().find(|s| s.series == series)?))
+}
+
+/// Resolve only a complete, historically selectable v1 path. Do not select a
+/// similar CPU, an arbitrary sibling module, or a protocol on another interface.
+pub fn resolve_legacy(
+    vendor: &str,
+    series: &str,
+    cpu_or_module: &str,
+    interface: &str,
+    protocol: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    let vendor = if vendor == "Simulator" {
+        SIM_VENDOR
+    } else {
+        vendor
+    };
+    let (vendor, entry) = catalog_series(vendor, series)?;
+    let choice = if (vendor, series, cpu_or_module) == (SIM_VENDOR, SIM_SERIES, SIM_MODULE) {
+        SIM_LEGACY
+    } else {
+        cpu_or_module
+    };
+    entry.cpus.iter().find_map(|cpu| {
+        let module = cpu.modules.iter().find(|m| {
+            m.legacy_choice == choice
+                && m.candidates
+                    .iter()
+                    .any(|c| (c.interface, c.protocol) == (interface, protocol))
+        })?;
+        Some((vendor, cpu.cpu, module.module))
+    })
+}
+
+/// Look up a canonical v2 selection. Aliases are intentionally exclusive to v1.
+pub fn find_candidate(
+    vendor: &str,
+    series: &str,
+    cpu: &str,
+    module: &str,
+    interface: &str,
+    protocol: &str,
+) -> Option<ProtocolCandidate> {
+    let (_, entry) = catalog_series(vendor, series)?;
+    let cpu = entry.cpus.iter().find(|c| c.cpu == cpu)?;
+    let module = cpu.modules.iter().find(|m| m.module == module)?;
+    module
+        .candidates
+        .iter()
+        .find(|c| (c.interface, c.protocol) == (interface, protocol))
+        .cloned()
 }
 
 // Keep the rows below in PLC_REFERENCE.md table order for side-by-side reviews.
 #[rustfmt::skip]
 pub fn build_plc_catalog() -> Vec<VendorEntry> {
     // The local simulator listens on its own port, independently of physical devices.
-    let simulator = vendor("Simulator (내장/가상 PLC)", vec![SeriesEntry {
-        series: "Mock Modbus TCP Server",
-        modules_or_cpus: vec!["scripts/mock_plc_server.py (127.0.0.1:5020)"],
+    let simulator = vendor(SIM_VENDOR, vec![SeriesSpec {
+        series: SIM_SERIES,
+        choices: vec![(SIM_LEGACY, "가상 PLC")],
+        module: Some(SIM_MODULE),
         candidates: vec![ProtocolCandidate {
             interface: ETH, protocol: "Modbus TCP", default_port: Some(5020), status: CONFIRMED,
             note: "로컬 가상 Modbus TCP 시뮬레이터 (Coils / Holding Registers)",
@@ -99,17 +256,18 @@ pub fn build_plc_catalog() -> Vec<VendorEntry> {
     vec![
         simulator,
         vendor("LS ELECTRIC", vec![
-            series("XGB + FEnet", &["FEnet"]).with(CONDITIONAL, "장착 모듈 서비스 설정 확인", &[(ETH, &["XGT 전용 TCP", "XGT 전용 UDP", "Modbus TCP"])]),
-            series("XGB + Cnet", &["Cnet"]).with(CONFIRMED, "Cnet 시리얼 전용 통신 및 Modbus RTU·ASCII 서버", &[(SERIAL, &["XGT 전용", "Modbus RTU", "Modbus ASCII"])]),
-            series("XGT / MASTER-K / GLOFA-GM + FEnet", &["XGK + FEnet", "XGI + FEnet", "XGR + FEnet", "MASTER-K + FEnet", "GLOFA-GM + FEnet"]).with(CONDITIONAL, LS_MODULE, &[(ETH, &["FEnet 전용"])]),
-            series("XGT / MASTER-K / GLOFA-GM + Cnet", &["XGK + Cnet", "XGI + Cnet", "XGR + Cnet", "MASTER-K + Cnet", "GLOFA-GM + Cnet"]).with(CONDITIONAL, LS_MODULE, &[(SERIAL, &["Cnet 전용"])]),
+            module_series("XGB + FEnet", "FEnet", &[("FEnet", "XGB")]).with(CONDITIONAL, "장착 모듈 서비스 설정 확인", &[(ETH, &["XGT 전용 TCP", "XGT 전용 UDP", "Modbus TCP"])]),
+            module_series("XGB + Cnet", "Cnet", &[("Cnet", "XGB")]).with(CONFIRMED, "Cnet 시리얼 전용 통신 및 Modbus RTU·ASCII 서버", &[(SERIAL, &["XGT 전용", "Modbus RTU", "Modbus ASCII"])]),
+            module_series("XGT / MASTER-K / GLOFA-GM + FEnet", "FEnet", &[("XGK + FEnet", "XGK"), ("XGI + FEnet", "XGI"), ("XGR + FEnet", "XGR"), ("MASTER-K + FEnet", "MASTER-K"), ("GLOFA-GM + FEnet", "GLOFA-GM")]).with(CONDITIONAL, LS_MODULE, &[(ETH, &["FEnet 전용"])]),
+            module_series("XGT / MASTER-K / GLOFA-GM + Cnet", "Cnet", &[("XGK + Cnet", "XGK"), ("XGI + Cnet", "XGI"), ("XGR + Cnet", "XGR"), ("MASTER-K + Cnet", "MASTER-K"), ("GLOFA-GM + Cnet", "GLOFA-GM")]).with(CONDITIONAL, LS_MODULE, &[(SERIAL, &["Cnet 전용"])]),
         ]),
         vendor("Mitsubishi Electric", vec![
             series("MELSEC iQ-F(FX5) / iQ-R / iQ-L", &["iQ-F(FX5)", "iQ-R", "iQ-L"]).with(CONDITIONAL, "CPU·포트별 지원 프레임 확인", &[(ETH, &["SLMP", "MC"])]),
             series("MELSEC-Q / L / QnA (Ethernet)", &["MELSEC-Q", "MELSEC-L", "MELSEC-QnA"]).with(CONDITIONAL, "프레임·모듈 확인", &[(ETH, &["MC"])]),
-            series("MELSEC-Q / L / QnA (시리얼 지원 모듈)", &["MELSEC-Q", "MELSEC-L", "MELSEC-QnA"]).with(CONDITIONAL, "프레임·모듈 확인 (시리얼 MC 지원 모듈)", &[(SERIAL, &["MC"])]),
-            series("MELSEC-A / AnS + AJ71E71N3-T 계열", &["AJ71E71N3-T 계열"]).with(CONFIRMED, "MC A 호환 1E. 구형 시리얼은 모듈별 확인", &[(ETH, &["MC A 호환 1E"])]),
-            series("MELSEC-F (Ethernet 지원 모듈)", &["FX1", "FX2", "FX3"]).with(CONDITIONAL, "MC 지원 Ethernet 모듈 확인", &[(ETH, &["MC"])]),
+            series("MELSEC-Q / L / QnA (시리얼 지원 모듈)", &["MELSEC-Q", "MELSEC-L", "MELSEC-QnA"]).via("시리얼 MC 지원 모듈 (형번 미지정)").with(CONDITIONAL, "프레임·모듈 확인 (시리얼 MC 지원 모듈)", &[(SERIAL, &["MC"])]),
+            // v1 identified only the module family; do not infer an exact CPU.
+            module_series("MELSEC-A / AnS + AJ71E71N3-T 계열", "AJ71E71N3-T 계열", &[("AJ71E71N3-T 계열", "MELSEC-A / AnS")]).with(CONFIRMED, "MC A 호환 1E. 구형 시리얼은 모듈별 확인", &[(ETH, &["MC A 호환 1E"])]),
+            series("MELSEC-F (Ethernet 지원 모듈)", &["FX1", "FX2", "FX3"]).via("MC 지원 Ethernet 모듈 (형번 미지정)").with(CONDITIONAL, "MC 지원 Ethernet 모듈 확인", &[(ETH, &["MC"])]),
             series("MELSEC-F (구형 FX 시리얼)", &["FX1", "FX2", "FX3"]).with(CONDITIONAL, "구형 FX 시리얼 Computer Link 지원 확인", &[(SERIAL, &["Computer Link"])]),
         ]),
         vendor("Siemens", vec![
@@ -143,7 +301,7 @@ pub fn build_plc_catalog() -> Vec<VendorEntry> {
             series("FP0R / FPΣ / FP-X / FP-XH / FP2", &["FP0R", "FPΣ", "FP-X", "FP-XH", "FP2"]).with(CONDITIONAL, "FP0H/FP7 외 모델별 확인", PANASONIC),
         ]),
         vendor("KEYENCE", vec![
-            series("KV Nano + KV-NC1EP", &["KV-NC1EP"]).with(CONFIRMED, "KV Nano + KV-NC1EP 구성", &[(ETH, &["KV Host Link", "MC", "EtherNet/IP"])]),
+            module_series("KV Nano + KV-NC1EP", "KV-NC1EP", &[("KV-NC1EP", "KV Nano")]).with(CONFIRMED, "KV Nano + KV-NC1EP 구성", &[(ETH, &["KV Host Link", "MC", "EtherNet/IP"])]),
             series("KV-X / 8000 / 7500 / 7300 / 5000 / 3000", &["KV-X", "KV-8000", "KV-7500", "KV-7300", "KV-5000", "KV-3000"]).with(CONDITIONAL, "모델·유닛별 지원 확인", &[(ETH, &["Modbus TCP", "EtherNet/IP"]), (SERIAL, &["Modbus RTU"])])
                 .with(CONDITIONAL, "모델·유닛별 인터페이스 확인", &[(UNKNOWN, &["Host Link", "MC/SLMP", "KV Socket"])]),
         ]),

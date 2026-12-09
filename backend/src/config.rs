@@ -1,7 +1,6 @@
+use crate::catalog::{find_candidate, resolve_legacy};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::net::IpAddr;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -13,16 +12,28 @@ pub enum ReadFunction {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlcTestConfig {
-    #[serde(default = "default_schema_version")]
+    #[serde(default = "v1")]
     pub schema_version: u32,
     pub name: String,
     pub vendor: String,
     pub series: String,
-    pub cpu_or_module: String,
+    // Input only: v1 selected a single CPU-or-module label.
+    #[serde(default, skip_serializing)]
+    pub cpu_or_module: Option<String>,
+    #[serde(default)]
+    pub cpu: String,
+    #[serde(default)]
+    pub module: String,
     pub interface: String,
     pub protocol: String,
+    #[serde(default)]
     pub host: String,
+    #[serde(default)]
     pub port: u16,
+    #[serde(default)]
+    pub serial_port: String,
+    #[serde(default)]
+    pub baudrate: u32,
     #[serde(default = "default_unit_id")]
     pub unit_id: u8,
     #[serde(default = "default_timeout_ms")]
@@ -33,18 +44,15 @@ pub struct PlcTestConfig {
     pub count: u16,
 }
 
-fn default_schema_version() -> u32 {
+fn v1() -> u32 {
     1
 }
-
 fn default_unit_id() -> u8 {
     1
 }
-
 fn default_timeout_ms() -> u64 {
     2000
 }
-
 fn default_read_function() -> ReadFunction {
     ReadFunction::HoldingRegisters
 }
@@ -60,6 +68,10 @@ pub struct LoadConfigResult {
 pub enum ConfigError {
     #[error("설정 검증 실패: {0}")]
     Validation(String),
+    #[error("지원하지 않는 설정 스키마 버전입니다: {0}")]
+    UnsupportedVersion(u32),
+    #[error("다른 요청이 이 설정 파일을 저장 또는 복구하고 있습니다.")]
+    Busy,
     #[error("파일 입출력 오류: {0}")]
     Io(#[from] std::io::Error),
     #[error("설정 파싱 오류 (원본: {primary}, 백업: {backup})")]
@@ -68,233 +80,111 @@ pub enum ConfigError {
     Parse(String),
 }
 
-impl PlcTestConfig {
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.host.trim().is_empty() {
-            return Err(ConfigError::Validation("호스트(IP)는 비어 있을 수 없습니다.".into()));
-        }
-        if self.port == 0 {
-            return Err(ConfigError::Validation("포트 번호는 1~65535 범위여야 합니다.".into()));
-        }
-        if self.timeout_ms == 0 || self.timeout_ms > 60_000 {
-            return Err(ConfigError::Validation(
-                "타임아웃은 1~60000ms 범위여야 합니다.".into(),
-            ));
-        }
-        if self.count == 0 || self.count > 125 {
-            return Err(ConfigError::Validation(
-                "읽기 개수는 1~125 범위여야 합니다.".into(),
-            ));
-        }
-        Ok(())
-    }
+fn invalid(message: &str) -> ConfigError {
+    ConfigError::Validation(message.into())
 }
 
-fn is_toml_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
-}
-
-fn backup_path_for(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".bak");
-    PathBuf::from(os)
-}
-
-fn temp_path_for(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".tmp");
-    PathBuf::from(os)
-}
-
-fn parse_config_str(raw: &str, path: &Path) -> Result<PlcTestConfig, String> {
-    let cfg: PlcTestConfig = if is_toml_path(path) {
-        toml::from_str(raw).map_err(|e| e.to_string())?
-    } else {
-        serde_json::from_str(raw).map_err(|e| e.to_string())?
-    };
-    cfg.validate().map_err(|e| e.to_string())?;
-    Ok(cfg)
-}
-
-/// 설정 검증 후 동일 볼륨의 임시 파일에 쓰고 `sync_all` 뒤 원자적으로 교체한다.
-/// 기존 파일이 있으면 `.bak` 백업을 갱신한다.
-pub fn save_config_atomic(path: &Path, config: &PlcTestConfig) -> Result<(), ConfigError> {
-    config.validate()?;
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+pub fn validate_tcp(host: &str, port: u16) -> Result<(), ConfigError> {
+    host.parse::<IpAddr>()
+        .map_err(|_| invalid("유효한 IPv4 또는 IPv6 주소를 입력하세요."))?;
+    if port == 0 {
+        return Err(invalid("포트 번호는 1~65535 범위여야 합니다."));
     }
-
-    let serialized = if is_toml_path(path) {
-        toml::to_string_pretty(config)
-            .map_err(|e| ConfigError::Parse(format!("TOML 직렬화 실패: {e}")))?
-    } else {
-        serde_json::to_string_pretty(config)
-            .map_err(|e| ConfigError::Parse(format!("JSON 직렬화 실패: {e}")))?
-    };
-
-    let tmp_path = temp_path_for(path);
-    let bak_path = backup_path_for(path);
-
-    {
-        let mut tmp_file = File::create(&tmp_path)?;
-        tmp_file.write_all(serialized.as_bytes())?;
-        tmp_file.sync_all()?;
-    }
-
-    // 기존 유효 파일이 존재하면 .bak으로 백업
-    if path.exists() {
-        fs::copy(path, &bak_path)?;
-        // Windows에서 대상 파일이 이미 존재할 때 rename 실패를 방지하기 위해
-        // 백업 완료 후 원본을 제거하고 임시 파일을 rename 한다.
-        fs::remove_file(path)?;
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        // 교체 실패 시 백업이 있다면 원본 복구 시도
-        if bak_path.exists() && !path.exists() {
-            let _ = fs::copy(&bak_path, path);
-        }
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ConfigError::Io(err));
-    }
-
     Ok(())
 }
 
-/// JSON/TOML 설정 파일을 불러온다. 본문이 손상되었고 `.bak`가 유효하면 자동 복구한다.
-pub fn load_config_with_recovery(path: &Path) -> Result<LoadConfigResult, ConfigError> {
-    let bak_path = backup_path_for(path);
+pub fn validate_timeout(ms: u64) -> Result<(), ConfigError> {
+    if !(1..=60_000).contains(&ms) {
+        return Err(invalid("타임아웃은 1~60000ms 범위여야 합니다."));
+    }
+    Ok(())
+}
 
-    match fs::read_to_string(path) {
-        Ok(raw) => match parse_config_str(&raw, path) {
-            Ok(config) => Ok(LoadConfigResult {
-                config,
-                recovered_from_backup: false,
-                recovery_reason: None,
-            }),
-            Err(primary_err) => {
-                if bak_path.exists() {
-                    let bak_raw = fs::read_to_string(&bak_path)?;
-                    match parse_config_str(&bak_raw, path) {
-                        Ok(config) => Ok(LoadConfigResult {
-                            config,
-                            recovered_from_backup: true,
-                            recovery_reason: Some(format!(
-                                "원본 설정 손상으로 .bak에서 복구됨: {primary_err}"
-                            )),
-                        }),
-                        Err(bak_err) => Err(ConfigError::ParseWithBackupFailure {
-                            primary: primary_err,
-                            backup: bak_err,
-                        }),
-                    }
-                } else {
-                    Err(ConfigError::Parse(primary_err))
+impl PlcTestConfig {
+    pub fn normalized(&self) -> Result<Self, ConfigError> {
+        let mut cfg = self.clone();
+        let serial = matches!(cfg.interface.as_str(), "Serial" | "RS-232");
+        match cfg.schema_version {
+            1 => {
+                let legacy = cfg
+                    .cpu_or_module
+                    .take()
+                    .ok_or_else(|| invalid("v1 CPU/통신 모듈이 없습니다."))?;
+                let (vendor, cpu, module) = resolve_legacy(
+                    &cfg.vendor,
+                    &cfg.series,
+                    &legacy,
+                    &cfg.interface,
+                    &cfg.protocol,
+                )
+                .ok_or_else(|| invalid("카탈로그에 없는 v1 장비·프로토콜 조합입니다."))?;
+                cfg.vendor = vendor.into();
+                cfg.cpu = cpu.into();
+                cfg.module = module.into();
+                cfg.schema_version = 2;
+                // No serial driver in stage 1; v1 had no serial connection fields.
+                if serial && cfg.serial_port.is_empty() {
+                    cfg.serial_port = "COM1".into();
+                }
+                if serial && cfg.baudrate == 0 {
+                    cfg.baudrate = 9600;
                 }
             }
-        },
-        Err(io_err) => {
-            if bak_path.exists() {
-                let bak_raw = fs::read_to_string(&bak_path)?;
-                match parse_config_str(&bak_raw, path) {
-                    Ok(config) => Ok(LoadConfigResult {
-                        config,
-                        recovered_from_backup: true,
-                        recovery_reason: Some(format!(
-                            "원본 파일 읽기 실패로 .bak에서 복구됨: {io_err}"
-                        )),
-                    }),
-                    Err(bak_err) => Err(ConfigError::ParseWithBackupFailure {
-                        primary: io_err.to_string(),
-                        backup: bak_err,
-                    }),
+            2 => {
+                if cfg.cpu_or_module.is_some() {
+                    return Err(invalid("v2에서는 CPU와 모듈을 따로 지정하세요."));
                 }
-            } else {
-                Err(ConfigError::Io(io_err))
+                find_candidate(
+                    &cfg.vendor,
+                    &cfg.series,
+                    &cfg.cpu,
+                    &cfg.module,
+                    &cfg.interface,
+                    &cfg.protocol,
+                )
+                .ok_or_else(|| {
+                    invalid("카탈로그에 없는 제조사·시리즈·CPU·모듈·프로토콜 조합입니다.")
+                })?;
+            }
+            other => return Err(ConfigError::UnsupportedVersion(other)),
+        }
+        if cfg.name.trim().is_empty() {
+            return Err(invalid("프로필 이름을 입력하세요."));
+        }
+        if cfg.interface == "Ethernet" {
+            validate_tcp(&cfg.host, cfg.port)?;
+        }
+        if serial {
+            let port = cfg.serial_port.to_ascii_uppercase();
+            if !port.strip_prefix("COM").is_some_and(|n| {
+                !n.starts_with('0')
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                    && n.parse::<u32>().is_ok()
+            }) {
+                return Err(invalid(
+                    "시리얼 포트는 COM1, COM10과 같은 형식이어야 합니다.",
+                ));
+            }
+            cfg.serial_port = port;
+            if cfg.baudrate == 0 {
+                return Err(invalid("Baudrate는 양의 정수여야 합니다."));
+            }
+            if cfg.protocol.starts_with("Modbus ") && !(1..=247).contains(&cfg.unit_id) {
+                return Err(invalid(
+                    "시리얼 Modbus 읽기의 Unit ID는 1~247 범위여야 합니다.",
+                ));
             }
         }
+        validate_timeout(cfg.timeout_ms)?;
+        if !(1..=125).contains(&cfg.count) {
+            return Err(invalid("읽기 개수는 1~125 범위여야 합니다."));
+        }
+        if cfg.address.checked_add(cfg.count - 1).is_none() {
+            return Err(invalid("읽기 마지막 주소가 65535를 초과합니다."));
+        }
+        Ok(cfg)
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn sample_config() -> PlcTestConfig {
-        PlcTestConfig {
-            schema_version: 1,
-            name: "테스트 PLC".into(),
-            vendor: "Simulator".into(),
-            series: "Mock Modbus TCP Server".into(),
-            cpu_or_module: "mock_plc_server.py".into(),
-            interface: "Ethernet".into(),
-            protocol: "Modbus TCP".into(),
-            host: "127.0.0.1".into(),
-            port: 5020,
-            unit_id: 1,
-            timeout_ms: 2000,
-            read_function: ReadFunction::HoldingRegisters,
-            address: 0,
-            count: 5,
-        }
-    }
-
-    fn temp_file(ext: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("plc_conn_tester_cfg_{nanos}.{ext}"))
-    }
-
-    #[test]
-    fn save_and_load_json_and_toml() {
-        let cfg = sample_config();
-        for ext in ["json", "toml"] {
-            let p = temp_file(ext);
-            save_config_atomic(&p, &cfg).unwrap();
-            let loaded = load_config_with_recovery(&p).unwrap();
-            assert!(!loaded.recovered_from_backup);
-            assert_eq!(loaded.config, cfg);
-            let _ = fs::remove_file(&p);
-            let _ = fs::remove_file(backup_path_for(&p));
-        }
-    }
-
-    #[test]
-    fn corrupted_primary_recovers_from_bak() {
-        let mut cfg_a = sample_config();
-        cfg_a.name = "설정 A".into();
-        let mut cfg_b = sample_config();
-        cfg_b.name = "설정 B".into();
-
-        let p = temp_file("json");
-        save_config_atomic(&p, &cfg_a).unwrap();
-        save_config_atomic(&p, &cfg_b).unwrap();
-
-        // 본문 파일 강제 손상
-        fs::write(&p, "{ corrupted json !!!").unwrap();
-
-        let loaded = load_config_with_recovery(&p).unwrap();
-        assert!(loaded.recovered_from_backup);
-        assert_eq!(loaded.config.name, "설정 A");
-
-        let _ = fs::remove_file(&p);
-        let _ = fs::remove_file(backup_path_for(&p));
-    }
-
-    #[test]
-    fn invalid_config_is_rejected() {
-        let mut bad = sample_config();
-        bad.port = 0;
-        let p = temp_file("json");
-        assert!(save_config_atomic(&p, &bad).is_err());
-    }
-}
+mod tests;

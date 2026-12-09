@@ -1,7 +1,7 @@
 // Windows integration test. Exercise the unmodified release WebView without enabling DevTools.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { access, mkdtemp, rm } from 'node:fs/promises';
+import { access, copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -18,25 +18,151 @@ const backend = join(process.env.CARGO_TARGET_DIR || join(root, 'backend/target'
 await access(exe);
 await access(backend);
 
-async function checkBrowser(page, url, catalog) {
+async function checkBrowser(page, url, catalog, directory) {
   const problems = [];
+  const expectedHttpErrors = [];
   page.on('pageerror', e => problems.push(e.message));
   page.on('console', msg => {
-    if (['error', 'warning'].includes(msg.type())) problems.push(msg.text());
+    if (['error', 'warning'].includes(msg.type())) {
+      problems.push({ url: msg.location().url, text: msg.text() });
+    }
   });
   await page.goto(url);
   await page.getByText(`PLC 카탈로그 ${catalog.length}개 항목 로드 완료 (호스트: browser)`).waitFor();
-  const vendors = page.getByRole('combobox', { name: '제조사', exact: true });
+
+  const active = page.locator('section[aria-label="활성 설정"]');
+  const original = await active.textContent();
+  const dialog = page.getByRole('dialog', { name: 'PLC 연결 설정' });
+  const button = name => dialog.getByRole('button', { name, exact: true });
+  const field = (role, name) => dialog.getByRole(role, { name, exact: true });
+  const select = name => field('combobox', name);
+  const name = field('textbox', '프로필 이름');
+  const path = field('textbox', '백엔드 파일 경로 (JSON / TOML)');
+  const port = field('spinbutton', 'TCP 포트');
+  const open = async () => {
+    await page.getByRole('button', { name: '설정 열기' }).click();
+    await dialog.waitFor();
+  };
+  const closed = () => page.locator('dialog').waitFor({ state: 'detached' });
+  async function submit(action, endpoint, success = true) {
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.url() === `${url}/api/config/${endpoint}` && r.request().method() === 'POST'),
+      button(action).click(),
+    ]);
+    assert.equal(response.ok(), success, `${action}: ${response.status()}`);
+    const body = await response.json();
+    if (!success) {
+      assert.ok(response.status() >= 400 && response.status() < 500 && body.error);
+      expectedHttpErrors.push({ url: response.url(), status: response.status() });
+      await dialog.getByText(body.error, { exact: true }).waitFor();
+    } else if (action === '적용') {
+      await closed();
+    } else {
+      await dialog.getByRole('status').waitFor();
+    }
+    return body;
+  }
+
+  await open();
+  await name.fill('폐기할 초안');
+  await button('새로 만들기').click();
+  const initial = await submit('검증', 'validate');
+  assert.equal(initial.schema_version, 2);
+  assert.ok(!('cpu_or_module' in initial));
+  assert.ok(initial.vendor.startsWith('Simulator'));
+  const simulator = catalog.find(v => v.vendor === initial.vendor).series_list.find(s => s.series === initial.series)
+    .cpus.find(c => c.cpu === initial.cpu).modules.find(m => m.module === initial.module);
+  assert.equal(initial.port, simulator.candidates.find(c => c.protocol === 'Modbus TCP').default_port);
+
+  // Both formats are written and reopened by the Rust process, not the browser.
+  for (const [ext, count] of [['json', 3], ['toml', 4]]) {
+    const file = join(directory, `roundtrip.${ext}`);
+    await name.fill(`${ext} 왕복 프로필`);
+    await field('spinbutton', '개수').fill(String(count));
+    await path.fill(file);
+    const wanted = await submit('검증', 'validate');
+    assert.equal(wanted.count, count);
+    await submit('저장', 'save');
+    const bytes = await readFile(file, 'utf8');
+    if (ext === 'json') assert.deepEqual(JSON.parse(bytes), wanted);
+    else assert.match(bytes, /schema_version\s*=\s*2/);
+    await name.fill('저장되지 않은 변경');
+    assert.deepEqual((await submit('파일 열기', 'load')).config, wanted);
+    assert.equal(await name.inputValue(), wanted.name);
+    assert.equal(await active.textContent(), original, '저장·검증·열기가 활성 설정을 바꾸면 안 됩니다.');
+  }
+
+  // Copy the original on-disk v1 shape; saving it through v2 first would not test migration on load.
+  const legacy = join(directory, 'legacy.json');
+  await copyFile(new URL('./fixtures/simulator-v1.json', import.meta.url), legacy);
+  await path.fill(legacy);
+  const migrated = (await submit('파일 열기', 'load')).config;
+  assert.equal(migrated.schema_version, 2);
+  assert.equal(migrated.cpu, initial.cpu);
+  assert.equal(migrated.module, initial.module);
+  assert.equal(await name.inputValue(), '이전 시뮬레이터 프로필');
+  assert.equal(await field('spinbutton', '시작 주소').inputValue(), '2');
+  assert.deepEqual(await submit('적용', 'validate'), migrated);
+  assert.ok((await active.textContent()).includes(migrated.name));
+
+  await open();
+  const beforeInvalid = await active.textContent();
+  await name.fill('적용되면 안 되는 프로필');
+  await port.fill('65536');
+  await submit('적용', 'validate', false); // native integer overflow, not a local browser validation message
+  assert.equal(await port.inputValue(), '65536');
+  assert.equal(await active.textContent(), beforeInvalid);
+  await button('취소').click();
+  await closed();
+  await open();
+  assert.equal(await name.inputValue(), migrated.name);
+  assert.equal(await port.inputValue(), String(migrated.port));
+
+  const vendors = select('제조사'), series = select('시리즈'), cpu = select('CPU');
+  const module = select('모듈 / 포트'), protocols = select('프로토콜');
   assert.equal(await vendors.locator('option').count(), catalog.length);
   await vendors.selectOption('LS ELECTRIC');
-  const series = page.getByRole('combobox', { name: '시리즈', exact: true });
-  const protocols = page.getByRole('combobox', { name: '인터페이스 / 프로토콜' });
   await series.selectOption('XGB + FEnet');
-  await protocols.selectOption({ label: 'Ethernet / Modbus TCP (조건부)' });
-  assert.equal(await page.getByRole('spinbutton', { name: '포트', exact: true }).inputValue(), '502');
+  assert.equal(await cpu.inputValue(), 'XGB');
+  assert.equal(await module.inputValue(), 'FEnet');
+  await protocols.selectOption({ label: 'Ethernet / Modbus TCP' });
+  assert.equal(await port.inputValue(), '502');
+  await dialog.getByText('조건부', { exact: true }).waitFor();
+  await dialog.getByText('장착 모듈 서비스 설정 확인', { exact: true }).waitFor();
+  await protocols.selectOption({ label: 'Ethernet / XGT 전용 TCP' });
+  assert.equal(await port.inputValue(), '', '기본값이 없는 후보에 이전 포트가 남으면 안 됩니다.');
   await series.selectOption('XGB + Cnet');
-  assert.equal(await page.getByRole('button', { name: '1회 읽기 실행' }).isDisabled(), true);
-  assert.equal(await protocols.getByText('Modbus TCP', { exact: false }).count(), 0);
+  assert.equal(await module.inputValue(), 'Cnet');
+  assert.ok(!(await protocols.locator('option').allTextContents()).some(t => t.includes('Modbus TCP')));
+
+  // A CPU with both Ethernet and serial modules: switching only the module must narrow the candidates.
+  await vendors.selectOption('Siemens');
+  const siemens = catalog.find(v => v.vendor === 'Siemens').series_list.find(s => s.cpus.some(c => c.cpu === 'S7-1500'));
+  await series.selectOption(siemens.series);
+  await cpu.selectOption('S7-1500');
+  const serial = siemens.cpus.find(c => c.cpu === 'S7-1500').modules.find(m => m.candidates.some(c => c.protocol === 'Modbus RTU'));
+  await module.selectOption(serial.module);
+  assert.deepEqual(await protocols.locator('option').allTextContents(), serial.candidates.map(c => `${c.interface} / ${c.protocol}`));
+  await protocols.selectOption({ label: 'Serial / Modbus RTU' });
+  assert.equal(await port.count(), 0);
+  assert.equal(await field('textbox', '호스트 IP').count(), 0);
+  assert.equal(await field('textbox', '시리얼 포트').inputValue(), 'COM1');
+  assert.equal(await field('spinbutton', 'Baudrate').inputValue(), '9600');
+  await field('textbox', '시리얼 포트').fill('com7');
+  await field('spinbutton', 'Baudrate').fill('19200');
+  const normalized = await submit('적용', 'validate');
+  assert.equal(normalized.serial_port, 'COM7');
+  assert.equal(normalized.baudrate, 19200);
+  await active.getByText('시험 드라이버 없음', { exact: true }).waitFor();
+  assert.ok((await active.textContent()).includes('COM7 / 19200'));
+  assert.equal(await active.getByRole('button', { name: '1회 읽기 실행' }).count(), 0);
+  assert.equal(await active.getByRole('button', { name: /레지스터 쓰기/ }).count(), 0);
+  // Chromium may log the deliberately rejected POST as a network console error. Match that single
+  // resource/status only; runtime errors, warnings, and other failed resources still fail the test.
+  for (const { url: failed, status } of expectedHttpErrors) {
+    const i = problems.findIndex(p => p.url === failed && p.text?.includes(`Failed to load resource: the server responded with a status of ${status}`));
+    if (i !== -1) problems.splice(i, 1);
+  }
   assert.deepEqual(problems, []);
 }
 
@@ -80,7 +206,7 @@ try {
   }
   assert.ok(catalog, 'Rust 백엔드 기동 실패');
   edge = await chromium.launch({ channel: 'msedge' });
-  await checkBrowser(await edge.newPage(), api, catalog);
+  await checkBrowser(await edge.newPage(), api, catalog, await mkdtemp(join(profile, 'settings-')));
   desktop = spawn(exe, [], { env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: profile }, stdio: 'inherit' });
   const deadline = Date.now() + 30000;
   while (!desktopCatalog && Date.now() < deadline && desktop.exitCode === null) {

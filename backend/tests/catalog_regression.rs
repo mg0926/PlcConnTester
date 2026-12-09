@@ -1,7 +1,7 @@
 #[path = "../src/catalog.rs"]
 mod catalog;
 
-use catalog::build_plc_catalog;
+use catalog::{build_plc_catalog, find_candidate, resolve_legacy};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Independently transcribed acceptance matrix. Each line names an actual row
@@ -214,9 +214,139 @@ fn legacy_json_and_simulator_default_are_preserved() -> Result<(), serde_json::E
                 "candidates": [{
                     "interface": "Ethernet", "protocol": "Modbus TCP", "default_port": 5020,
                     "status": "문서 확인", "note": "로컬 가상 Modbus TCP 시뮬레이터 (Coils / Holding Registers)"
+                }],
+                "cpus": [{
+                    "cpu": "가상 PLC",
+                    "modules": [{
+                        "module": "mock_plc_server.py",
+                        "candidates": [{
+                            "interface": "Ethernet", "protocol": "Modbus TCP", "default_port": 5020,
+                            "status": "문서 확인", "note": "로컬 가상 Modbus TCP 시뮬레이터 (Coils / Holding Registers)"
+                        }]
+                    }]
                 }]
             }]
         })
     );
     Ok(())
+}
+
+#[test]
+fn all_v1_paths_and_full_hierarchy_match_in_both_directions() -> Result<(), String> {
+    let catalog = build_plc_catalog();
+    assert_eq!(catalog.len(), 23);
+    for v in catalog {
+        for s in v.series_list {
+            // The original, independently checked 35-row matrix supplies the
+            // source of truth. Every v1 path must retain the entire candidate,
+            // not just its protocol or the first interface offered by a CPU.
+            let mut expected = BTreeSet::new();
+            for legacy in &s.modules_or_cpus {
+                for c in &s.candidates {
+                    let old = (v.vendor, s.series, legacy, c.interface, c.protocol);
+                    let (vendor, cpu, module) =
+                        resolve_legacy(v.vendor, s.series, legacy, c.interface, c.protocol)
+                            .ok_or_else(|| format!("unresolved v1 selector: {old:?}"))?;
+                    assert_eq!(vendor, v.vendor);
+                    let key = (cpu, module, c.interface, c.protocol);
+                    assert!(expected.insert(key), "v1 choices collapsed: {old:?}");
+                    assert_eq!(
+                        find_candidate(vendor, s.series, cpu, module, c.interface, c.protocol)
+                            .as_ref(),
+                        Some(c),
+                        "{old:?} -> {key:?}"
+                    );
+                }
+            }
+            let mut cpu_names = BTreeSet::new();
+            assert!(!s.cpus.is_empty());
+            for cpu in s.cpus {
+                assert!(cpu_names.insert(cpu.cpu) && !cpu.cpu.is_empty());
+                assert!(!cpu.modules.is_empty());
+                let mut module_names = BTreeSet::new();
+                for m in cpu.modules {
+                    assert!(module_names.insert(m.module) && !m.module.is_empty());
+                    assert!(!m.candidates.is_empty());
+                    for c in m.candidates {
+                        let key = (cpu.cpu, m.module, c.interface, c.protocol);
+                        assert!(
+                            expected.remove(&key),
+                            "extra/duplicate nested path: {key:?}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                expected.is_empty(),
+                "{} / {}: {expected:?}",
+                v.vendor,
+                s.series
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn historical_simulator_aliases_are_limited_to_the_simulator_v1_path() {
+    let vendor = "Simulator (내장/가상 PLC)";
+    let series = "Mock Modbus TCP Server";
+    let cpu = "가상 PLC";
+    let module = "mock_plc_server.py";
+    for v1_vendor in [vendor, "Simulator"] {
+        for selector in [module, "scripts/mock_plc_server.py (127.0.0.1:5020)"] {
+            assert_eq!(
+                resolve_legacy(v1_vendor, series, selector, "Ethernet", "Modbus TCP"),
+                Some((vendor, cpu, module))
+            );
+        }
+    }
+    assert!(resolve_legacy("Simulator", series, module, "Serial", "Modbus TCP").is_none());
+    assert!(resolve_legacy("Simulator", "unknown", module, "Ethernet", "Modbus TCP").is_none());
+    assert!(resolve_legacy(
+        "LS ELECTRIC",
+        "XGB + FEnet",
+        module,
+        "Ethernet",
+        "Modbus TCP"
+    )
+    .is_none());
+    assert!(find_candidate("Simulator", series, cpu, module, "Ethernet", "Modbus TCP").is_none());
+}
+
+#[test]
+#[rustfmt::skip]
+fn explicit_hardware_and_interface_scoped_ports_do_not_cross() {
+    for (vendor, series, old, cpu, module, interface, protocol) in [
+        ("LS ELECTRIC", "XGB + FEnet", "FEnet", "XGB", "FEnet", "Ethernet", "Modbus TCP"),
+        ("LS ELECTRIC", "XGT / MASTER-K / GLOFA-GM + Cnet", "XGK + Cnet", "XGK", "Cnet", "Serial", "Cnet 전용"),
+        ("Mitsubishi Electric", "MELSEC-A / AnS + AJ71E71N3-T 계열", "AJ71E71N3-T 계열", "MELSEC-A / AnS", "AJ71E71N3-T 계열", "Ethernet", "MC A 호환 1E"),
+        ("Mitsubishi Electric", "MELSEC-F (Ethernet 지원 모듈)", "FX2", "FX2", "MC 지원 Ethernet 모듈 (형번 미지정)", "Ethernet", "MC"),
+        ("KEYENCE", "KV Nano + KV-NC1EP", "KV-NC1EP", "KV Nano", "KV-NC1EP", "Ethernet", "MC"),
+        ("Siemens", "S7-200 SMART", "S7-200 SMART", "S7-200 SMART", "Ethernet 포트/모듈 (형번 미지정)", "Ethernet", "Modbus TCP"),
+        ("Siemens", "S7-200 SMART", "S7-200 SMART", "S7-200 SMART", "시리얼 포트/모듈 (형번 미지정)", "Serial", "Modbus RTU"),
+        ("Siemens", "S7-200", "S7-200", "S7-200", "CP (형번 미확인)", "CP (인터페이스 미확인)", "미확인"),
+        ("KEYENCE", "KV-X / 8000 / 7500 / 7300 / 5000 / 3000", "KV-X", "KV-X", "통신 포트/모듈 (인터페이스 미확인)", "미확인", "KV Socket"),
+    ] {
+        assert_eq!(
+            resolve_legacy(vendor, series, old, interface, protocol),
+            Some((vendor, cpu, module)),
+            "{vendor} / {series} / {old} / {protocol}"
+        );
+    }
+
+    for (vendor, series, cpu, module, interface, protocol) in [
+        ("LS ELECTRIC", "XGB + FEnet", "XGB", "Cnet", "Ethernet", "Modbus TCP"),
+        ("LS ELECTRIC", "XGB + FEnet", "XGK", "FEnet", "Ethernet", "Modbus TCP"),
+        ("KEYENCE", "KV Nano + KV-NC1EP", "KV-X", "KV-NC1EP", "Ethernet", "MC"),
+        ("KEYENCE", "KV Nano + KV-NC1EP", "KV Nano", "KV-NC1EP", "Ethernet", "Modbus TCP"),
+        ("Siemens", "S7-200 SMART", "S7-200 SMART", "Ethernet 포트/모듈 (형번 미지정)", "Serial", "Modbus RTU"),
+        ("Siemens", "S7-200 SMART", "S7-200 SMART", "시리얼 포트/모듈 (형번 미지정)", "Ethernet", "Modbus TCP"),
+    ] {
+        assert!(
+            find_candidate(vendor, series, cpu, module, interface, protocol).is_none(),
+            "unexpected candidate: {series} / {cpu} / {module} / {protocol}"
+        );
+    }
+    assert!(resolve_legacy("LS ELECTRIC", "XGB + Cnet", "FEnet", "Serial", "Modbus RTU").is_none());
 }

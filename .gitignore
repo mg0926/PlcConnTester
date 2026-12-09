@@ -32,6 +32,8 @@ logs/
 memory.json
 *.tmp
 *.bak
+*.json.lock
+*.toml.lock
 
 # OS / IDE
 .DS_Store

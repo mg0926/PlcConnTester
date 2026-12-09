@@ -138,7 +138,7 @@ pub async fn modbus_tcp_read(
 
     // 1단계: TCP 연결
     let addr = format!("{host}:{port}");
-    let mut stream = match timeout(dur, TcpStream::connect(&addr)).await {
+    let mut stream = match timeout(dur, TcpStream::connect((host, port))).await {
         Ok(Ok(s)) => {
             let _ = s.set_nodelay(true);
             s
@@ -328,7 +328,7 @@ pub async fn modbus_tcp_write_register(
     let raw_tx_hex = to_hex(&req);
 
     let addr = format!("{host}:{port}");
-    let mut stream = match timeout(dur, TcpStream::connect(&addr)).await {
+    let mut stream = match timeout(dur, TcpStream::connect((host, port))).await {
         Ok(Ok(s)) => {
             let _ = s.set_nodelay(true);
             s
