@@ -2,7 +2,7 @@
   import type { TierMode } from './tierMachine';
   import type { TierStore } from './tierStore.svelte';
 
-  let { tier }: { tier: TierStore } = $props();
+  let { tier, locked = false }: { tier: TierStore; locked?: boolean } = $props();
 
   const modes: ReadonlyArray<{ id: TierMode; label: string; desc: string }> = [
     { id: 'auto', label: 'Auto', desc: 'FPS 저하 시 자동 하향' },
@@ -36,7 +36,8 @@
           class:active={tier.mode === m.id}
           aria-pressed={tier.mode === m.id}
           title={m.desc}
-          onclick={() => tier.requestMode(m.id)}
+          disabled={locked}
+          onclick={() => !locked && tier.requestMode(m.id)}
         >
           {m.label}
         </button>
@@ -54,10 +55,10 @@
         </span>
       </div>
       <div class="confirm-actions">
-        <button type="button" class="primary" onclick={() => tier.confirmUpgrade()}>
+        <button type="button" class="primary" disabled={locked} onclick={() => !locked && tier.confirmUpgrade()}>
           변경 유지 ({remainingSec}s)
         </button>
-        <button type="button" class="danger" onclick={() => tier.revertUpgrade()}>
+        <button type="button" class="danger" disabled={locked} onclick={() => !locked && tier.revertUpgrade()}>
           즉시 복원
         </button>
       </div>

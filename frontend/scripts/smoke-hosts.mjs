@@ -1,6 +1,6 @@
 // Windows integration test. Exercise the unmodified release WebView without enabling DevTools.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { access, copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import { connect as tcpConnect, createServer } from 'node:net';
@@ -31,6 +31,19 @@ async function checkBrowser(page, url, catalog, directory) {
   });
   await page.goto(url);
   await page.getByText(`PLC 카탈로그 ${catalog.length}개 항목 로드 완료 (호스트: browser)`).waitFor();
+
+  // OPS-HOST: 정적 SPA 및 REST API 응답에 구버전 캐시 차단 헤더 확인
+  for (const endpoint of ['/', '/api/health', '/api/catalog', '/api/poll']) {
+    const res = await fetch(`${url}${endpoint}`, { cache: 'no-store' });
+    assert.equal(res.status, 200, `${endpoint} status`);
+    assert.equal(
+      res.headers.get('cache-control'),
+      'no-store, no-cache, must-revalidate',
+      `${endpoint} Cache-Control`,
+    );
+    assert.equal(res.headers.get('pragma'), 'no-cache', `${endpoint} Pragma`);
+    assert.equal(res.headers.get('expires'), '0', `${endpoint} Expires`);
+  }
 
   const active = page.locator('section[aria-label="활성 설정"]');
   const original = await active.textContent();
@@ -198,20 +211,28 @@ let edge, desktop, core;
 let desktopCatalog, desktopPoll, desktopLease, desktopWsConnected = false;
 const relaySockets = new Set();
 const relay = httpServer(async (req, res) => {
-  if (req.method !== 'GET' || !['/api/catalog', '/api/poll', '/api/lease'].includes(req.url) ||
-      req.headers.origin !== 'http://tauri.localhost') {
+  const isHealth = req.method === 'GET' && req.url === '/api/health';
+  const isTauriApi =
+    req.method === 'GET' &&
+    ['/api/catalog', '/api/poll', '/api/lease'].includes(req.url) &&
+    req.headers.origin === 'http://tauri.localhost';
+  if (!isHealth && !isTauriApi) {
     res.writeHead(404).end();
     return;
   }
   try {
-    const upstream = await fetch(`${api}${req.url}`, { headers: { Origin: req.headers.origin } });
+    const upstream = await fetch(`${api}${req.url}`, {
+      headers: req.headers.origin ? { Origin: req.headers.origin } : {},
+    });
     const body = await upstream.text();
     const origin = upstream.headers.get('access-control-allow-origin');
+    const cacheControl = upstream.headers.get('cache-control') ?? 'no-store, no-cache, must-revalidate';
     res.writeHead(upstream.status, {
       'Content-Type': 'application/json',
-      'Access-Control-Allow-Origin': origin ?? '',
+      'Cache-Control': cacheControl,
+      'Access-Control-Allow-Origin': origin ?? '*',
     }).end(body, () => {
-      if (upstream.ok && (origin === '*' || origin === req.headers.origin)) {
+      if (isTauriApi && upstream.ok && (origin === '*' || origin === req.headers.origin)) {
         if (req.url === '/api/catalog') desktopCatalog = JSON.parse(body);
         else if (req.url === '/api/poll') desktopPoll = JSON.parse(body);
         else if (req.url === '/api/lease') desktopLease = JSON.parse(body);
@@ -274,8 +295,64 @@ try {
     assert.ok(desktopPoll?.some(device => device.id === 'mc-B' && device.phase === 'stopped'),
       '릴리스 WebView2가 브라우저에서 제어한 장비의 중앙 상태를 수신해야 합니다.');
     assert.deepEqual(desktopPoll, await (await fetch(`${api}/api/poll`)).json());
+
+    // 1단계: 외부 서비스/릴레이 종료 후 포트 3001 해제 -> 사이드카 자동 기동·상태 확인·정상 종료 검증
+    desktop.kill();
+    await delay(400);
+    for (const s of relaySockets) s.destroy();
+    relaySockets.clear();
+    await new Promise(ok => relay.close(ok));
+
+    const sidecarDir = await mkdtemp(join(profile, 'msi-layout-'));
+    const stagedDesktop = join(sidecarDir, 'plc-conn-tester-desktop.exe');
+    const stagedSidecar = join(sidecarDir, 'plc-conn-tester-backend.exe');
+    await copyFile(exe, stagedDesktop);
+    await copyFile(backend, stagedSidecar);
+
+    const sidecarProfile = await mkdtemp(join(profile, 'webview2-sidecar-'));
+    desktop = spawn(stagedDesktop, [], {
+      cwd: sidecarDir,
+      env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: sidecarProfile },
+      stdio: 'inherit',
+    });
+
+    let sidecarHealth;
+    const sidecarDeadline = Date.now() + 15000;
+    while (!sidecarHealth && Date.now() < sidecarDeadline && desktop.exitCode === null) {
+      const res = await fetch('http://127.0.0.1:3001/api/health', { cache: 'no-store' }).catch(() => null);
+      if (res && res.ok) {
+        assert.equal(res.headers.get('cache-control'), 'no-store, no-cache, must-revalidate');
+        sidecarHealth = await res.json();
+      } else {
+        await delay(150);
+      }
+    }
+    assert.equal(sidecarHealth?.service, 'plc-conn-tester-backend', 'Tauri 앱이 번들된 백엔드 사이드카를 자동 기동해야 합니다.');
+
+    // 메인 창을 정상 닫아(WM_CLOSE) RunEvent::Exit -> 사이드카 자동 종료까지 확인
+    try {
+      execFileSync('powershell', [
+        '-NoProfile',
+        '-Command',
+        `$p = Get-Process -Id ${desktop.pid} -ErrorAction SilentlyContinue; if ($p) { $null = $p.CloseMainWindow() }`,
+      ]);
+    } catch { /* fallback to kill in finally */ }
+
+    const stopDeadline = Date.now() + 10000;
+    let sidecarStopped = false;
+    while (Date.now() < stopDeadline) {
+      const alive = await fetch('http://127.0.0.1:3001/api/health', { cache: 'no-store' })
+        .then(r => r.ok)
+        .catch(() => false);
+      if (!alive && desktop.exitCode !== null) {
+        sidecarStopped = true;
+        break;
+      }
+      await delay(200);
+    }
+    assert.ok(sidecarStopped, 'Tauri 데스크톱 창 종료 시 자체 기동한 백엔드 사이드카도 함께 종료되어야 합니다.');
   }
-  console.log(`Edge 설정·스트림·제어권·폴링 통합 및 콘솔 정상${browserOnly ? '' : ` / 릴리스 Tauri 출처에서 카탈로그 ${catalog.length}개·바이너리 WS·Lease 확인`}`);
+  console.log(`Edge 설정·스트림·제어권·터치잠금·캐시차단 통합 정상${browserOnly ? '' : ` / 릴리스 Tauri 외부감지·사이드카 자동기동/종료 및 카탈로그 ${catalog.length}개 확인`}`);
 } finally {
   desktop?.kill();
   core?.kill();

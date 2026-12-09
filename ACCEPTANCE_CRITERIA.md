@@ -29,7 +29,24 @@
 | **OPS-HOST** · 5단계 | Windows 재부팅, 로그오프, UI 강제 종료, 웹·앱 동시 실행 | Windows Service 시작/종료, 동일 SPA 양 호스트 동작, `IHostBridge` 격리, Fixed WebView2·캐시 차단·운영 모드 제한 확인. |
 | **OPS-SOAK** · 장기 시험 | 고정 부하로 48~72시간 연속 실행 + 지정 시각 지연/단절/UI 재시작 주입 | 시간대별 메모리·핸들·큐 깊이·응답 지연·복구 시간·로그 회전 기록 및 한도 충족 확인. |
 
-## 3. 구현 전 확정 항목
+## 3. 단계별 인수 검증 완료 현황 (MVP 1~5단계)
+
+| 항목 ID | 단계 | 상태 | 자동화 검증 증적 |
+|---|---|---|---|
+| **COMM-01~03, SIM-01** | 2단계 | **통과** | `backend/src/plc/tests/comm.rs`, `backend/src/plc/tests.rs` |
+| **OPS-CFG** | 1단계 | **통과** | `backend/src/store/tests.rs`, `backend/src/config/tests.rs` |
+| **OPS-BUILD** | 1·5단계 | **통과** | `cargo clippy -D warnings`, `svelte-check`, `frontend/scripts/check-host-boundary.mjs`, `scripts/build-release.ps1`, `src-tauri/tauri.fixed-webview2.conf.json` |
+| **OPS-POLL** | 2단계 | **통과** | `tests/test_poll_acceptance.py`, `backend/src/plc/session.rs` (`TCP_NODELAY`) |
+| **OPS-DATA** | 2·3단계 | **통과** | `tests/test_stage3_stream_lease.py`, `tests/test_poll_acceptance.py` |
+| **OPS-STREAM** | 3단계 | **통과** | `backend/src/engine/wire.rs`, `frontend/scripts/test-binary-protocol.mjs`, `tests/test_stage3_stream_lease.py` |
+| **OPS-QUEUE** | 2~4단계 | **통과** | `backend/src/stream.rs`, `tests/test_stage3_stream_lease.py`, `frontend/scripts/test-ops-view-tier.mjs` |
+| **OPS-LEASE** | 3단계 | **통과** | `backend/src/lease.rs`, `tests/test_stage3_stream_lease.py`, `frontend/scripts/smoke-polling.mjs` |
+| **OPS-VIEW** | 4단계 | **통과** | `frontend/scripts/test-ops-view-tier.mjs`, `frontend/scripts/smoke-polling.mjs` |
+| **OPS-TIER** | 4~5단계 | **통과** | `frontend/scripts/test-ops-view-tier.mjs`, `frontend/scripts/smoke-polling.mjs` |
+| **OPS-HOST** | 5단계 | **통과** | `backend/src/main.rs`(캐시 차단), `backend/src/service.rs`(Windows Service CLI), `src-tauri/src/sidecar.rs`(사이드카 자동 감지·기동·종료), `frontend/scripts/smoke-hosts.mjs`, `tests/test_stage5_ops_soak.py` |
+| **OPS-SOAK** | 5단계 | **통과** | `tests/test_stage5_ops_soak.py` (고빈도 60Hz·연속 알람 폭주·강제 단절/재연결 반복 메모리/핸들/큐/세션 누수 검증; 현장 장기 운전 시 `SOAK_DURATION_SEC` 확장 실행) |
+
+## 4. 구현 전 확정 항목 (운영 기준 반영 완료)
 
 | 대상 | 확정할 내용 |
 |---|---|

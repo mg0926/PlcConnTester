@@ -68,23 +68,53 @@ cargo +stable-x86_64-pc-windows-msvc tauri build
 실제 호스트 시험에는 설치된 Edge와 WebView2가 필요하다. 아래 검증으로 백엔드와 릴리스를 빌드한 뒤, 3001번 포트가 비어 있을 때 `npm --prefix frontend run test:hosts`를 실행한다. 시험은 전용 Rust 백엔드를 기동하고 Edge에서 설정 창·파일 저장·콘솔을 검사한다. 릴리스 WebView2 전용 임시 프로필을 열어 `http://tauri.localhost`에서 실제로 온 요청에 같은 카탈로그가 반환되는지도 확인한다. `CARGO_TARGET_DIR`를 따로 지정했다면 `npm --prefix frontend run test:hosts -- <릴리스 exe 절대경로>`로 전달한다.
 
 - 브라우저는 `http://127.0.0.1:3001/`에서 같은 SPA의 `/api`를 사용한다. Vite 단독 개발 시 `npm --prefix frontend run dev`의 `/api` 프록시도 같은 서버를 가리킨다.
-- 데스크톱은 `frontend/dist/`를 내장하고 `IHostBridge`를 통해 `http://127.0.0.1:3001`의 REST API를 사용한다. 백엔드를 먼저 실행한다. 백엔드 설정 경로는 두 호스트 모두 **백엔드 작업 디렉터리** 기준이다.
-- 백엔드와 데스크톱은 별도 프로세스다. 이번 설치본은 UI 호스트용이며 백엔드 서비스나 Fixed Version WebView2를 설치하지 않는다. 릴리스 결과는 `src-tauri/target/release/` 아래에 생성된다.
+- 데스크톱은 `frontend/dist/`를 내장하고 `IHostBridge`를 통해 `http://127.0.0.1:3001`의 REST API와 바이너리 WebSocket을 사용한다.
+- **백엔드 사이드카 자동 감지·기동**: 데스크톱 앱 실행 시 먼저 `127.0.0.1:3001/api/health`를 확인해 외부 Windows Service나 콘솔 백엔드가 이미 실행 중이면 자동 연결한다. 외부 백엔드가 없으면 MSI에 함께 번들된 `plc-conn-tester-backend.exe` 사이드카를 백그라운드로 자동 기동·상태 확인하고, 데스크톱 창 종료 시 자체 기동한 사이드카만 정리한다.
+- 릴리스 결과는 `src-tauri/target/release/` 및 `src-tauri/target/release/bundle/msi/` 아래에 생성된다.
+
+### 오프라인 현장 배포용 Fixed Version WebView2 번들링 (`OPS-BUILD`)
+
+인터넷이 차단된 공장·현장 PC에서는 Microsoft Edge WebView2 **Fixed Version Runtime (x64)**을 MSI 설치본에 동봉해 배포한다.
+
+1. 인터넷이 연결된 빌드 PC에서 Microsoft 공식 WebView2 다운로드 페이지의 **Fixed Version (x64)** `.cab` 파일(예: `Microsoft.WebView2.FixedVersionRuntime.<버전>.x64.cab`)을 내려받는다.
+2. 아래 빌드 스크립트로 `.cab` 압축 해제, 백엔드 사이드카 스테이징, 검사, 오프라인 MSI 패키징을 한 번에 수행한다:
+
+```powershell
+# .cab 파일에서 자동 압축 해제 후 Fixed Version WebView2 동봉 MSI 빌드
+.\scripts\build-release.ps1 -CabPath "C:\downloads\Microsoft.WebView2.FixedVersionRuntime.x64.cab" -RequireFixedWebView2
+```
+
+3. 이미 `src-tauri\webview2-fixed\` 폴더(내부에 `msedgewebview2.exe` 존재)에 압축을 풀어 두었다면 아래 명령으로 바로 빌드할 수 있다:
+
+```powershell
+# PowerShell 빌드 스크립트 사용 (권장)
+.\scripts\build-release.ps1 -RequireFixedWebView2
+
+# 또는 Tauri CLI에 오버레이 설정 직접 전달
+node scripts/stage-sidecar.mjs --build
+cargo +stable-x86_64-pc-windows-msvc tauri build --config src-tauri/tauri.fixed-webview2.conf.json
+```
+
+`src-tauri/webview2-fixed/`와 `src-tauri/binaries/*.exe`는 대용량 바이너리이므로 `.gitignore`로 Git 추적에서 제외되어 있다.
 
 ## 5. 재현 가능한 검증
 
 ```powershell
 npm --prefix frontend run check
 npm --prefix frontend run build
+cargo +stable-x86_64-pc-windows-msvc build --locked --manifest-path backend/Cargo.toml
+node scripts/stage-sidecar.mjs --build
 foreach ($manifest in 'backend/Cargo.toml', 'src-tauri/Cargo.toml') {
     cargo +stable-x86_64-pc-windows-msvc check --locked --manifest-path $manifest
     cargo +stable-x86_64-pc-windows-msvc clippy --locked --manifest-path $manifest --all-targets -- -D warnings
     cargo +stable-x86_64-pc-windows-msvc test --locked --manifest-path $manifest
 }
-cargo +stable-x86_64-pc-windows-msvc build --locked --manifest-path backend/Cargo.toml
 .\.venv\Scripts\python.exe -m pytest -W error
 cargo +stable-x86_64-pc-windows-msvc tauri build
+npm --prefix frontend run test:hosts
 ```
+
+24/7 장기 운영 Soak 테스트(`tests/test_stage5_ops_soak.py`)의 기본 회귀 시간은 6초이며, 현장 장시간 시험 시 `SOAK_DURATION_SEC` 환경변수로 연장 실행할 수 있다(예: `$env:SOAK_DURATION_SEC='3600'; .\.venv\Scripts\python.exe -m pytest tests/test_stage5_ops_soak.py -v`).
 
 ## 6. 1단계 설정 API
 

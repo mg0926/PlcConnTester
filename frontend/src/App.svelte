@@ -16,12 +16,15 @@
   import TierControlBar from './lib/TierControlBar.svelte';
   import AgvViewport from './lib/AgvViewport.svelte';
   import AlarmVirtualTable from './lib/AlarmVirtualTable.svelte';
+  import TouchLockBar from './lib/TouchLockBar.svelte';
   import { canRead, hasDriver, isInternal, isMc, isModbus, isSerial, newSimulatorConfig, selection } from './lib/catalog';
   import { hostBridge } from './lib/hostBridge';
+  import { installOpsGuard } from './lib/opsGuard';
   import { AlarmStore } from './lib/alarmStore.svelte';
   import { LeaseStore } from './lib/leaseStore.svelte';
   import { TelemetryStreamStore } from './lib/streamStore.svelte';
   import { TierStore } from './lib/tierStore.svelte';
+  import { TouchLockStore } from './lib/touchLockStore.svelte';
 
   interface LogEntry {
     timestamp: string;
@@ -33,6 +36,7 @@
   const streamStore = new TelemetryStreamStore();
   const alarmStore = new AlarmStore();
   const tierStore = new TierStore();
+  const touchLock = new TouchLockStore();
 
   let catalog = $state<VendorEntry[]>([]);
   let configPath = $state(hostBridge.getDefaultConfigPath());
@@ -58,7 +62,7 @@
   }
 
   async function handleTestRead() {
-    if (!config || !canRead(config) || busy) return;
+    if (touchLock.locked || !config || !canRead(config) || busy) return;
     busy = true;
     errorMessage = null;
     try {
@@ -84,7 +88,7 @@
   }
 
   async function handleTestWrite() {
-    if (!config || !isModbus(config) || !validWrite || busy) return;
+    if (touchLock.locked || !config || !isModbus(config) || !validWrite || busy) return;
     busy = true;
     errorMessage = null;
     try {
@@ -134,7 +138,23 @@
     }
   }
 
+  $effect(() => {
+    if (touchLock.locked && editing) {
+      editing = false;
+    }
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle(
+        'ops-restricted',
+        hostBridge.hostType === 'tauri' || touchLock.locked,
+      );
+    }
+  });
+
   onMount(() => {
+    const stopOpsGuard = installOpsGuard({
+      hostType: hostBridge.hostType,
+      isLocked: () => touchLock.locked,
+    });
     const stopLease = leaseStore.start();
     const stopStream = streamStore.start(leaseStore.clientId);
     const stopAlarmFeed = streamStore.onDevicesUpdated((devices, serverTsMs) => {
@@ -147,6 +167,8 @@
       stopAlarmFeed();
       stopStream();
       stopLease();
+      touchLock.dispose();
+      stopOpsGuard();
     };
   });
 </script>
@@ -160,8 +182,9 @@
     <div class="status-pill">{statusMessage}</div>
   </header>
 
-  <StreamLeaseBar stream={streamStore} lease={leaseStore} />
-  <TierControlBar tier={tierStore} />
+  <TouchLockBar {touchLock} />
+  <StreamLeaseBar stream={streamStore} lease={leaseStore} locked={touchLock.locked} />
+  <TierControlBar tier={tierStore} locked={touchLock.locked} />
 
   {#if errorMessage}
     <div class="alert-error">{errorMessage}</div>
@@ -170,7 +193,7 @@
   <section class="card" aria-label="활성 설정">
     <div class="section-header">
       <h2>활성 연결 설정</h2>
-      <button onclick={() => editing = true} disabled={busy || !config}>설정 열기</button>
+      <button onclick={() => !touchLock.locked && (editing = true)} disabled={touchLock.locked || busy || !config}>설정 열기</button>
     </div>
     {#if config}
       <strong>{config.name}</strong>
@@ -189,10 +212,10 @@
           · 시작 주소 {config.address} · 개수 {config.count} · 타임아웃 {config.timeout_ms} ms · 폴링 {config.poll_interval_ms ?? 100} ms
         </div>
         <div class="row actions">
-          <button class="primary" onclick={handleTestRead} disabled={busy}>1회 읽기 실행</button>
+          <button class="primary" onclick={handleTestRead} disabled={touchLock.locked || busy}>1회 읽기 실행</button>
           {#if isModbus(config)}
-            <input type="number" aria-label="쓸 값" bind:value={writeValue} min="0" max="65535" class="small-input" />
-            <button onclick={handleTestWrite} disabled={busy || !validWrite || !leaseStore.isHolder}>
+            <input type="number" aria-label="쓸 값" bind:value={writeValue} min="0" max="65535" class="small-input" disabled={touchLock.locked} />
+            <button onclick={handleTestWrite} disabled={touchLock.locked || busy || !validWrite || !leaseStore.isHolder}>
               단일 레지스터 쓰기 (FC 06)
             </button>
           {/if}
@@ -202,20 +225,20 @@
       {/if}
     {:else}
       <p class="muted">활성 설정이 없습니다.</p>
-      {#if !busy}<button onclick={loadCatalog}>카탈로그 다시 불러오기</button>{/if}
+      {#if !busy}<button onclick={loadCatalog} disabled={touchLock.locked}>카탈로그 다시 불러오기</button>{/if}
     {/if}
   </section>
 
-  {#if editing && config}
+  {#if editing && config && !touchLock.locked}
     <ConfigDialog {catalog} initial={config} initialPath={configPath}
       onapply={applyConfig} ondismiss={() => editing = false} />
   {/if}
 
-  <PollPanel {config} stream={streamStore} lease={leaseStore} />
+  <PollPanel {config} stream={streamStore} lease={leaseStore} locked={touchLock.locked} />
 
   <AgvViewport stream={streamStore} tier={tierStore} />
 
-  <AlarmVirtualTable alarms={alarmStore} />
+  <AlarmVirtualTable alarms={alarmStore} locked={touchLock.locked} />
 
   {#if lastResult}
     <section class="card">
@@ -268,6 +291,16 @@
     font-family: 'Segoe UI', system-ui, sans-serif;
     background: #0f172a;
     color: #e2e8f0;
+  }
+  :global(html.ops-restricted body) {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  :global(html.ops-restricted input),
+  :global(html.ops-restricted textarea),
+  :global(html.ops-restricted select) {
+    user-select: text;
+    -webkit-user-select: text;
   }
   .container {
     max-width: 1120px;

@@ -3,7 +3,11 @@
   import type { LeaseStore } from './leaseStore.svelte';
   import type { TelemetryStreamStore } from './streamStore.svelte';
 
-  let { stream, lease }: { stream: TelemetryStreamStore; lease: LeaseStore } = $props();
+  let { stream, lease, locked = false }: {
+    stream: TelemetryStreamStore;
+    lease: LeaseStore;
+    locked?: boolean;
+  } = $props();
 
   const hzOptions: StreamHz[] = [10, 30, 60];
   const connLabels = {
@@ -40,12 +44,13 @@
           type="button"
           class:active={stream.hz === option}
           aria-pressed={stream.hz === option}
-          onclick={() => stream.setHz(option)}
+          disabled={locked}
+          onclick={() => !locked && stream.setHz(option)}
         >
           {option}Hz
         </button>
       {/each}
-      <button type="button" onclick={() => stream.requestSnapshot()} disabled={stream.connectionState !== 'connected'}>
+      <button type="button" onclick={() => !locked && stream.requestSnapshot()} disabled={locked || stream.connectionState !== 'connected'}>
         FullSnapshot 재동기화
       </button>
     </div>
@@ -73,15 +78,15 @@
     </div>
     <div class="controls" role="group" aria-label="제어권 관리">
       {#if lease.isHolder}
-        <button type="button" onclick={() => lease.release()} disabled={lease.busy}>
+        <button type="button" onclick={() => !locked && lease.release()} disabled={locked || lease.busy}>
           제어권 반납
         </button>
       {:else if lease.heldByOther}
-        <button type="button" class="danger" onclick={() => lease.takeover()} disabled={lease.busy}>
+        <button type="button" class="danger" onclick={() => !locked && lease.takeover()} disabled={locked || lease.busy}>
           관리자 강제 인계
         </button>
       {:else}
-        <button type="button" class="primary" onclick={() => lease.acquire()} disabled={lease.busy}>
+        <button type="button" class="primary" onclick={() => !locked && lease.acquire()} disabled={locked || lease.busy}>
           제어권 획득
         </button>
       {/if}

@@ -235,7 +235,7 @@
   </div>
 
   <div class="viewport-grid">
-    <div class="canvas-wrap" bind:this={containerEl}>
+    <div class="canvas-wrap" data-allow-zoom="true" bind:this={containerEl}>
       <canvas
         bind:this={canvasEl}
         aria-label="AGV 설비 상태 캔버스"

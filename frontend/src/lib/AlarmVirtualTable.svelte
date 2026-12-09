@@ -2,7 +2,7 @@
   import type { AlarmEvent, AlarmSeverity } from './alarmBuffer';
   import type { AlarmStore } from './alarmStore.svelte';
 
-  let { alarms }: { alarms: AlarmStore } = $props();
+  let { alarms, locked = false }: { alarms: AlarmStore; locked?: boolean } = $props();
 
   const ROW_HEIGHT = 34;
   const OVERSCAN = 6;
@@ -182,11 +182,11 @@
       {scrollLocked ? '자동 스크롤 잠금됨' : '자동 스크롤 잠금'}
     </button>
 
-    <button type="button" onclick={() => alarms.injectBurst(10_000)}>
+    <button type="button" disabled={locked} onclick={() => !locked && alarms.injectBurst(10_000)}>
       +10,000건 부하 주입
     </button>
 
-    <button type="button" onclick={() => alarms.clear()} disabled={alarms.count === 0}>
+    <button type="button" onclick={() => !locked && alarms.clear()} disabled={locked || alarms.count === 0}>
       비우기
     </button>
   </div>

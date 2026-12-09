@@ -9,7 +9,8 @@ mod stream;
 
 use axum::{
     extract::{rejection::JsonRejection, Path, Query, State, WebSocketUpgrade},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::map_response,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -395,6 +396,19 @@ async fn ws_stream(
     }))
 }
 
+async fn no_cache_headers(mut response: Response) -> Response {
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+        );
+        headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        headers.insert(header::EXPIRES, HeaderValue::from_static("0"));
+    }
+    response
+}
+
 fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -424,19 +438,22 @@ fn build_router(state: AppState) -> Router {
         .with_state(state);
 
     let static_dir = PathBuf::from("frontend/dist");
-    if static_dir.exists() {
-        api.fallback_service(ServeDir::new(static_dir)).layer(cors)
+    let router = if static_dir.exists() {
+        api.fallback_service(ServeDir::new(static_dir))
     } else {
-        api.layer(cors)
-    }
+        api
+    };
+    router.layer(map_response(no_cache_headers)).layer(cors)
 }
 
 async fn serve(
+    bind_override: Option<String>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     on_ready: impl FnOnce(),
 ) -> std::io::Result<()> {
-    let bind_addr =
-        std::env::var("PLC_TESTER_BIND").unwrap_or_else(|_| "127.0.0.1:3001".to_string());
+    let bind_addr = bind_override
+        .or_else(|| std::env::var("PLC_TESTER_BIND").ok())
+        .unwrap_or_else(|| "127.0.0.1:3001".to_string());
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!("PlcConnTester Rust 백엔드 시작: http://{bind_addr}");
 
@@ -470,4 +487,41 @@ async fn serve(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
     service::entry()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    #[tokio::test]
+    async fn no_cache_headers_applied_to_normal_responses_and_skipped_for_ws_upgrade() {
+        let normal = no_cache_headers(Response::new(Body::empty())).await;
+        assert_eq!(
+            normal
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store, no-cache, must-revalidate")
+        );
+        assert_eq!(
+            normal
+                .headers()
+                .get(header::PRAGMA)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        assert_eq!(
+            normal
+                .headers()
+                .get(header::EXPIRES)
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+
+        let mut ws_resp = Response::new(Body::empty());
+        *ws_resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        let ws_resp = no_cache_headers(ws_resp).await;
+        assert!(ws_resp.headers().get(header::CACHE_CONTROL).is_none());
+    }
 }

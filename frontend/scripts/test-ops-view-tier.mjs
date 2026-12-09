@@ -13,9 +13,11 @@ async function loadTsModule(relPath) {
 
 const alarmMod = await loadTsModule('../src/lib/alarmBuffer.ts');
 const tierMod = await loadTsModule('../src/lib/tierMachine.ts');
+const lockMod = await loadTsModule('../src/lib/touchLockMachine.ts');
 
 const { AlarmRingBuffer, detectStreamAlarms } = alarmMod;
 const { TierMachine, CONFIRMATION_TIMEOUT_MS, TIER_PROFILES } = tierMod;
+const { TouchLockMachine, HOLD_UNLOCK_DURATION_MS, DEFAULT_UNLOCK_CODE } = lockMod;
 
 // ---------------------------------------------------------------------------
 // 1. OPS-VIEW / OPS-QUEUE: 고정 상한 링 버퍼 대량(25,000건) 삽입·필터·리사이즈 성능 검증
@@ -236,4 +238,82 @@ function makeMemoryStorage() {
   assert.match(snap.lastNotice, /자동 하향/);
 }
 
-console.log('OPS-VIEW(가상 스크롤 링 버퍼 25,000건·전이 감지) 및 OPS-TIER(15초 롤백·재기동 복구·Auto FPS 하향) 단위 검증 통과');
+// ---------------------------------------------------------------------------
+// 4. OPS-HOST: 현장 터치 잠금/해제 상태 머신 (2초 Long-Press / 해제 코드 / 복원)
+// ---------------------------------------------------------------------------
+{
+  let clock = 900_000;
+  const storage = makeMemoryStorage();
+  const lock = new TouchLockMachine({ storage, now: () => clock });
+  assert.equal(lock.canPerformControl(), true);
+  assert.equal(lock.holdDurationMs, HOLD_UNLOCK_DURATION_MS);
+
+  // 잠금 활성화
+  let snap = lock.lock();
+  assert.equal(snap.locked, true);
+  assert.equal(lock.canPerformControl(), false);
+
+  // 잠금 상태에서는 해제 코드 변경 불가
+  const deniedUpdate = lock.setUnlockCode('9999');
+  assert.equal(deniedUpdate.ok, false);
+
+  // 2초 미만(1,900ms) 길게 누르다 취소 시 잠금 유지
+  lock.startHold();
+  clock += 1_900;
+  const partial = lock.tickHold();
+  assert.equal(partial.unlocked, false);
+  assert.equal(partial.snapshot.locked, true);
+  assert.ok(partial.snapshot.holdProgress >= 0.9 && partial.snapshot.holdProgress < 1);
+  snap = lock.cancelHold();
+  assert.equal(snap.locked, true);
+  assert.equal(snap.holding, false);
+  assert.equal(snap.holdProgress, 0);
+
+  // 정확히 2초(2,000ms) 유지 시 잠금 해제
+  lock.startHold();
+  clock += HOLD_UNLOCK_DURATION_MS;
+  const completed = lock.tickHold();
+  assert.equal(completed.unlocked, true);
+  assert.equal(completed.snapshot.locked, false);
+  assert.equal(lock.canPerformControl(), true);
+
+  // 잠금 해제 상태에서 커스텀 코드 변경 후 다시 잠금 -> 오답 거부 / 정답 해제
+  assert.equal(lock.setUnlockCode('12').ok, false);
+  assert.equal(lock.setUnlockCode('7890').ok, true);
+  lock.lock();
+  assert.equal(lock.unlockWithCode(DEFAULT_UNLOCK_CODE).unlocked, false);
+  assert.equal(lock.getSnapshot().failedAttempts, 1);
+  assert.equal(lock.getSnapshot().locked, true);
+
+  // 재기동(스토리지 복원) 시 잠금 상태와 변경된 해제 코드가 유지되어야 한다.
+  const restored = new TouchLockMachine({ storage, now: () => clock });
+  assert.equal(restored.getSnapshot().locked, true);
+  assert.equal(restored.unlockWithCode('7890').unlocked, true);
+  assert.equal(restored.getSnapshot().locked, false);
+}
+
+// ---------------------------------------------------------------------------
+// 5. OPS-SOAK (프론트엔드 링 버퍼): 100,000건 연속 알람 폭주 후 상한·메모리 안정성
+// ---------------------------------------------------------------------------
+{
+  const soakBuf = new AlarmRingBuffer(10_000);
+  const start = performance.now();
+  for (let i = 0; i < 100_000; i++) {
+    soakBuf.push({
+      timestampMs: 1_700_000_000_000 + i,
+      deviceId: `plc-${(i % 8) + 1}`,
+      deviceName: `PLC-${(i % 8) + 1}`,
+      severity: i % 2 === 0 ? 'critical' : 'warning',
+      kind: i % 2 === 0 ? 'timeout' : 'device_error',
+      code: i % 2 === 0 ? 'COMM_TIMEOUT' : '0xC051',
+      message: `연속 폭주 알람 #${i + 1}`,
+    });
+  }
+  const elapsed = performance.now() - start;
+  assert.equal(soakBuf.getCount(), 10_000);
+  assert.equal(soakBuf.getDroppedCount(), 90_000);
+  assert.equal(soakBuf.getNewestAt(0)?.message, '연속 폭주 알람 #100000');
+  assert.ok(elapsed < 1000, `100,000건 연속 알람 폭주 처리 지연: ${elapsed.toFixed(1)}ms`);
+}
+
+console.log('OPS-VIEW(가상 스크롤 링 버퍼·폭주), OPS-TIER(15초 롤백·Auto FPS 하향), OPS-HOST(터치 잠금 2초 Long-Press/코드) 단위 검증 통과');

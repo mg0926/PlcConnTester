@@ -5,10 +5,11 @@
   import PollDevice from './PollDevice.svelte';
   import type { TelemetryStreamStore } from './streamStore.svelte';
 
-  let { config, stream, lease }: {
+  let { config, stream, lease, locked = false }: {
     config: PlcTestConfig | null;
     stream: TelemetryStreamStore;
     lease: LeaseStore;
+    locked?: boolean;
   } = $props();
 
   let id = $state('plc-1');
@@ -16,10 +17,11 @@
   let pending = $state<string[]>([]);
   let actionError = $state('');
   let streamStale = $derived(stream.connectionState !== 'connected' || !stream.hasFullSnapshot);
+  let canControl = $derived(lease.isHolder && !locked);
   const reason = (e: unknown) => e instanceof Error ? e.message : String(e);
 
   async function change(target: string, action: 'start' | 'stop' | 'reset') {
-    if (pending.includes(target)) return;
+    if (locked || pending.includes(target)) return;
     if (action === 'start' && (!validId || !config || !canRead(config))) return;
     pending = [...pending, target];
     actionError = '';
@@ -45,16 +47,18 @@
   <h2>장비별 폴링 (바이너리 실시간 스트림)</h2>
   <p>활성 설정으로 장비를 시작합니다. 설정 창을 바꿔도 실행 중인 장비의 설정은 바뀌지 않으며, 제어는 단일 제어권 보유 세션에서만 허용됩니다.</p>
   <div class="controls">
-    <label>장비 ID <input type="text" bind:value={id} aria-describedby="id-hint" aria-invalid={!validId} /></label>
+    <label>장비 ID <input type="text" bind:value={id} disabled={locked} aria-describedby="id-hint" aria-invalid={!validId} /></label>
     <button
       class="primary"
-      disabled={!validId || !config || !canRead(config) || !lease.isHolder || pending.includes(id)}
+      disabled={!validId || !config || !canRead(config) || !canControl || pending.includes(id)}
       onclick={() => change(id, 'start')}
     >
       폴링 시작
     </button>
     <span id="id-hint">영문, 숫자, - 또는 _ (1~64자)</span>
-    {#if !lease.isHolder}
+    {#if locked}
+      <span class="readonly-hint">터치 잠금 활성 · 조회 전용</span>
+    {:else if !lease.isHolder}
       <span class="readonly-hint">제어권 획득 후 시작/중지/리셋 가능</span>
     {/if}
   </div>
@@ -67,7 +71,7 @@
       {device}
       stale={streamStale}
       pending={pending.includes(device.id)}
-      canControl={lease.isHolder}
+      {canControl}
       onstop={target => change(target, 'stop')}
       onreset={target => change(target, 'reset')}
     />

@@ -20,6 +20,8 @@ build/
 backend/target/
 frontend/node_modules/
 frontend/dist/
+src-tauri/binaries/*.exe
+src-tauri/webview2-fixed/
 
 # 로그 파일
 *.log

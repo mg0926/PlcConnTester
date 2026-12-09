@@ -213,6 +213,51 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     await confirmDialog.waitFor({ state: 'detached' });
     await streamBar.getByText(/협상 30Hz/).waitFor();
 
+    // 5단계 OPS-HOST: 현장 터치 잠금 활성화 -> 조회/모니터링 허용 + 모든 제어 차단 -> 코드 해제 + 2초 Long-Press 해제
+    const lockBar = page.getByRole('region', { name: '현장 터치 잠금 제어' });
+    await lockBar.getByRole('button', { name: '터치 잠금 활성화', exact: true }).click();
+    await lockBar.getByText('터치 잠금 활성 · 조회 전용', { exact: true }).waitFor();
+
+    // 모든 제어 버튼 차단 확인
+    assert.ok(await page.getByRole('button', { name: '설정 열기', exact: true }).isDisabled());
+    assert.ok(await active.getByRole('button', { name: '1회 읽기 실행', exact: true }).isDisabled());
+    assert.ok(await start.isDisabled());
+    assert.ok(await stop('mc-B').isDisabled());
+    assert.ok(await resetBtn('mc-B').isDisabled());
+    assert.ok(await streamBar.getByRole('button', { name: '제어권 반납', exact: true }).isDisabled());
+    assert.ok(await tierBar.getByRole('button', { name: 'Ultra', exact: true }).isDisabled());
+    assert.ok(await alarmSection.getByRole('button', { name: '+10,000건 부하 주입', exact: true }).isDisabled());
+
+    // 조회·모니터링 허용 확인 (뷰포트 확대/축소, 알람 필터/스크롤 잠금)
+    await viewport.getByRole('button', { name: '확대 (+)', exact: true }).click();
+    await viewport.getByRole('button', { name: '화면 맞춤', exact: true }).click();
+    await alarmSection.getByRole('combobox', { name: '알람 심각도 필터' }).selectOption('warning');
+    await alarmSection.getByRole('combobox', { name: '알람 심각도 필터' }).selectOption('all');
+
+    // 잘못된 코드 거부 -> 올바른 기본 코드(2470) 해제 확인
+    await lockBar.getByLabel('잠금 해제 코드').fill('0000');
+    await lockBar.getByRole('button', { name: '코드로 해제', exact: true }).click();
+    await lockBar.getByRole('alert').filter({ hasText: /일치하지 않습니다/ }).waitFor();
+    assert.ok(await start.isDisabled());
+
+    await lockBar.getByLabel('잠금 해제 코드').fill('2470');
+    await lockBar.getByRole('button', { name: '코드로 해제', exact: true }).click();
+    await lockBar.getByText('운전 제어 허용', { exact: true }).waitFor();
+    assert.ok(await start.isEnabled());
+
+    // 2초 길게 누르기(Long-Press) 해제 확인: 0.4초 취소 시 잠금 유지, 2.2초 유지 시 해제
+    await lockBar.getByRole('button', { name: '터치 잠금 활성화', exact: true }).click();
+    const holdBtn = lockBar.getByRole('button', { name: '2초 길게 눌러 잠금 해제', exact: true });
+    await holdBtn.dispatchEvent('pointerdown');
+    await page.waitForTimeout(350);
+    await holdBtn.dispatchEvent('pointerup');
+    await lockBar.getByText('터치 잠금 활성 · 조회 전용', { exact: true }).waitFor();
+
+    await holdBtn.dispatchEvent('pointerdown');
+    await page.waitForTimeout(2200);
+    await lockBar.getByText('운전 제어 허용', { exact: true }).waitFor();
+    assert.ok(await start.isEnabled());
+
     station.setMode('values');
     await wire.getByText('3. 데이터 읽기: 성공', { exact: true }).waitFor();
     const resetSnap = await post('poll/mc-B/reset', () => resetBtn('mc-B').click());

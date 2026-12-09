@@ -159,6 +159,11 @@ export function withPollDefaults<T extends Pick<PlcTestConfig, 'poll_interval_ms
 
 const base = () => hostBridge.getApiBaseUrl();
 
+// OPS-HOST: 모든 REST 요청에 cache: 'no-store'를 강제해 구버전 응답 캐시를 차단한다.
+function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  return fetch(`${base()}${path}`, { ...init, cache: 'no-store' });
+}
+
 function leaseHeaders(auth?: LeaseAuth, json = false): Record<string, string> {
   const headers: Record<string, string> = {};
   if (json) headers['Content-Type'] = 'application/json';
@@ -187,12 +192,12 @@ async function parseOrThrow<T>(res: Response): Promise<T> {
 }
 
 export async function fetchCatalog(): Promise<VendorEntry[]> {
-  const res = await fetch(`${base()}/api/catalog`, { signal: AbortSignal.timeout(6000) });
+  const res = await apiFetch('/api/catalog', { signal: AbortSignal.timeout(6000) });
   return parseOrThrow<VendorEntry[]>(res);
 }
 
 export async function loadConfig(path: string): Promise<LoadConfigResult> {
-  const res = await fetch(`${base()}/api/config/load`, {
+  const res = await apiFetch('/api/config/load', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path }),
@@ -208,7 +213,7 @@ function configPayload(draft: ConfigDraft) {
 const preserveBlank = (_key: string, value: unknown) => value === undefined ? null : value;
 
 export async function validateConfig(draft: ConfigDraft): Promise<PlcTestConfig> {
-  const res = await fetch(`${base()}/api/config/validate`, {
+  const res = await apiFetch('/api/config/validate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(configPayload(draft), preserveBlank),
@@ -217,7 +222,7 @@ export async function validateConfig(draft: ConfigDraft): Promise<PlcTestConfig>
 }
 
 export async function saveConfig(path: string, draft: ConfigDraft): Promise<{ saved_path: string }> {
-  const res = await fetch(`${base()}/api/config/save`, {
+  const res = await apiFetch('/api/config/save', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path, config: configPayload(draft) }, preserveBlank),
@@ -226,7 +231,7 @@ export async function saveConfig(path: string, draft: ConfigDraft): Promise<{ sa
 }
 
 export async function testRead(config: PlcTestConfig): Promise<PlcReadResult> {
-  const res = await fetch(`${base()}/api/plc/test-read`, {
+  const res = await apiFetch('/api/plc/test-read', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
@@ -235,14 +240,14 @@ export async function testRead(config: PlcTestConfig): Promise<PlcReadResult> {
 }
 
 export async function fetchPolls(signal?: AbortSignal): Promise<PollSnapshot[]> {
-  const res = await fetch(`${base()}/api/poll`, { signal, cache: 'no-store' });
+  const res = await apiFetch('/api/poll', { signal });
   const list = await parseOrThrow<PollSnapshot[]>(res);
   if (!Array.isArray(list)) throw new Error('백엔드에서 장비 목록을 받지 못했습니다.');
   return list;
 }
 
 export async function startPoll(id: string, config: PlcTestConfig, auth?: LeaseAuth): Promise<PollSnapshot> {
-  const res = await fetch(`${base()}/api/poll/${encodeURIComponent(id)}/start`, {
+  const res = await apiFetch(`/api/poll/${encodeURIComponent(id)}/start`, {
     method: 'POST',
     headers: leaseHeaders(auth, true),
     body: JSON.stringify(withPollDefaults(config)),
@@ -252,7 +257,7 @@ export async function startPoll(id: string, config: PlcTestConfig, auth?: LeaseA
 }
 
 export async function stopPoll(id: string, auth?: LeaseAuth): Promise<PollSnapshot> {
-  const res = await fetch(`${base()}/api/poll/${encodeURIComponent(id)}/stop`, {
+  const res = await apiFetch(`/api/poll/${encodeURIComponent(id)}/stop`, {
     method: 'POST',
     headers: leaseHeaders(auth, false),
     signal: AbortSignal.timeout(6000),
@@ -261,7 +266,7 @@ export async function stopPoll(id: string, auth?: LeaseAuth): Promise<PollSnapsh
 }
 
 export async function resetPoll(id: string, auth?: LeaseAuth): Promise<PollSnapshot> {
-  const res = await fetch(`${base()}/api/poll/${encodeURIComponent(id)}/reset`, {
+  const res = await apiFetch(`/api/poll/${encodeURIComponent(id)}/reset`, {
     method: 'POST',
     headers: leaseHeaders(auth, false),
     signal: AbortSignal.timeout(6000),
@@ -280,7 +285,7 @@ export async function testWrite(
   },
   auth?: LeaseAuth,
 ): Promise<PlcReadResult> {
-  const res = await fetch(`${base()}/api/plc/test-write`, {
+  const res = await apiFetch('/api/plc/test-write', {
     method: 'POST',
     headers: leaseHeaders(auth, true),
     body: JSON.stringify(params),
@@ -289,7 +294,7 @@ export async function testWrite(
 }
 
 export async function fetchLease(signal?: AbortSignal): Promise<LeaseStatus> {
-  const res = await fetch(`${base()}/api/lease`, { signal, cache: 'no-store' });
+  const res = await apiFetch('/api/lease', { signal });
   return parseOrThrow<LeaseStatus>(res);
 }
 
@@ -299,7 +304,7 @@ export async function acquireLease(req: {
   host_type?: string;
   ttl_ms?: number;
 }): Promise<LeaseGrant> {
-  const res = await fetch(`${base()}/api/lease/acquire`, {
+  const res = await apiFetch('/api/lease/acquire', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
@@ -313,7 +318,7 @@ export async function renewLease(req: {
   token: string;
   ttl_ms?: number;
 }): Promise<LeaseGrant> {
-  const res = await fetch(`${base()}/api/lease/renew`, {
+  const res = await apiFetch('/api/lease/renew', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
@@ -326,7 +331,7 @@ export async function releaseLease(req: {
   client_id: string;
   token: string;
 }): Promise<LeaseStatus> {
-  const res = await fetch(`${base()}/api/lease/release`, {
+  const res = await apiFetch('/api/lease/release', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
@@ -344,7 +349,7 @@ export async function takeoverLease(req: {
   force: boolean;
   ttl_ms?: number;
 }): Promise<TakeoverGrant> {
-  const res = await fetch(`${base()}/api/lease/takeover`, {
+  const res = await apiFetch('/api/lease/takeover', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
