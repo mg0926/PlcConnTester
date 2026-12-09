@@ -37,7 +37,7 @@ def _start_mock_server(port: int, delay: float = 0.0) -> subprocess.Popen[str]:
     ]
     if delay > 0:
         cmd.extend(["--delay", str(delay)])
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(cmd, text=True)
     _wait_for_port("127.0.0.1", port)
     return proc
 

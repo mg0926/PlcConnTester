@@ -6,7 +6,7 @@
 - [PLC–PC 연결 참조표](PLC_REFERENCE.md)
 - [실행 계약 및 24/7 운영 인수 기준](ACCEPTANCE_CRITERIA.md)
 
-## 기술 스택
+## 기술 스택 (목표 아키텍처)
 
 | 계층 | 기술 구성 | 역할 |
 |---|---|---|
@@ -14,6 +14,25 @@
 | 통신 인터페이스 | **REST API + 바이너리 WebSocket** | 설정·제어는 REST, 실시간 상태 스트리밍은 고정 레이아웃 바이너리 WebSocket (`ArrayBuffer` / `TypedArray`) |
 | 프론트엔드 | **Svelte 5 / TypeScript** (정적 SPA) | 설정 UI, PLC 상태·제어 패널, 가상 스크롤 알람 표, Canvas 2D AGV 뷰포트 |
 | 데스크톱 앱 | **Tauri v2** | 브라우저와 동일 SPA 산출물 공유, Windows Fixed Version WebView2 포함, OS 기능은 `IHostBridge`로 격리 |
+| 개발·검증 | **Python / pytest** | 가상 Modbus TCP 서버와 자동화 시험 전용. 운영 백엔드·UI·데스크톱 앱에는 Python 런타임을 포함하지 않는다. |
+
+## 폴더와 실행 경계
+
+- `backend/`: 독립 실행하는 Rust/Tokio REST 서버. 카탈로그, 설정 파일, PLC 드라이버의 소유자다. 루트에서 기동하면 `frontend/dist/`도 제공한다.
+- `frontend/`: Svelte 5 정적 SPA. UI → REST 클라이언트 → 백엔드로 요청하고 호스트 차이는 `src/lib/hostBridge.ts`의 `IHostBridge`에서만 처리한다.
+- `src-tauri/`: 데스크톱 창과 패키징. `frontend/dist/`를 그대로 내장하며 브라우저와 같은 백엔드에 접속한다. 창마다 서버를 띄우거나 PLC 제어 상태를 복제하지 않는다.
+- `scripts/`, `tests/`: Python 가상 PLC와 모의 통신·백엔드 통합 시험. `docs/`: [개발 환경과 기동 절차](docs/DEV_SETUP.md). 기존 `src/`의 Python 코드는 제품 진입점이 아니다.
+
+## 현재 상태 — 1단계
+
+- **구현됨**: 설정 새로 만들기, JSON/TOML 저장·다시 열기, 유효성 검사, `.bak` 읽기 복구, 카탈로그 선택, Modbus TCP 가상 서버 읽기·쓰기 및 연결/응답/데이터의 3단계 판정. 참조표는 *연결 후보*이며 등록된 모든 프로토콜에 실행 드라이버가 있다는 뜻이 아니다.
+- **카탈로그**: 참조표 35행의 22개 제조사를 등록하고 가상 PLC는 별도 항목으로 유지한다. CPU·모듈은 현재 한 선택기에 표시한다. 조건부·도구 전용·읽기 사양 미확인을 구분하며, 미리 채운 포트는 확정된 장비 포트가 아닌 편집 가능한 서비스 기본값이다.
+- **미완료**: 현재 설정 UI는 별도 창이 아닌 메인 화면에 있다. 저장 코드는 `.tmp`를 `sync_all`한 후 기존 파일을 백업·삭제하고 이름을 바꾸므로, 삭제와 교체 사이까지 포함한 원자성은 보장되지 않는다. 파일 잠금·강제 종료·동시 쓰기를 포함한 `OPS-CFG` 인수는 남아 있다.
+- **데스크톱 골격과 5단계의 차이**: 공용 SPA와 호스트 브리지 연결까지가 이번 범위다. Windows Service, Fixed Version WebView2 동봉, 운영 모드 제한, 48~72시간 연속 운전은 별도 인수 항목이다.
+
+## Windows 빌드 기준
+
+x64 **MSVC** Rust 도구체인(`stable-x86_64-pc-windows-msvc`), Visual Studio Build Tools의 C++ 빌드 도구 및 Windows SDK, Node.js/npm, Tauri CLI v2를 사용한다. 두 Rust 프로젝트는 독립 Cargo 매니페스트와 잠금 파일을 사용한다. 검증 시 프론트엔드 타입·호스트 경계 검사와 정적 빌드 후 양쪽 crate의 `check` / `clippy` / `test`, 가상 PLC 통합 시험, Tauri 릴리스 빌드를 수행한다.
 
 ## 제품 MVP 구현 순서
 

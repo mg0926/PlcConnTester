@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The shared SPA uses REST; no native IPC commands are required.",
+  "windows": [
+    "main"
+  ],
+  "permissions": []
+}

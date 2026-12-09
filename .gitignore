@@ -17,6 +17,9 @@ dist/
 build/
 *.spec
 *.egg-info/
+backend/target/
+frontend/node_modules/
+frontend/dist/
 
 # 로그 파일
 *.log
