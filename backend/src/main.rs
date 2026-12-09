@@ -1,25 +1,40 @@
 mod catalog;
 mod config;
 mod engine;
+mod lease;
 mod plc;
 mod service;
 mod store;
+mod stream;
 
 use axum::{
-    extract::{rejection::JsonRejection, Path, State},
-    http::StatusCode,
+    extract::{rejection::JsonRejection, Path, Query, State, WebSocketUpgrade},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use catalog::{build_plc_catalog, find_candidate, ProtocolCandidate, VendorEntry};
 use config::{validate_tcp, validate_timeout, ConfigError, LoadConfigResult, PlcTestConfig};
 use engine::{ControlError, Engine, Snapshot};
+use lease::{
+    AcquireRequest, LeaseError, LeaseGrant, LeaseManager, LeaseStatus, ReleaseRequest,
+    RenewRequest, TakeoverGrant, TakeoverRequest,
+};
 use plc::{modbus::modbus_tcp_write_register, Driver, PlcReadResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use store::{load_config_with_recovery, save_config_atomic};
+use stream::{is_valid_hz, serve_ws, validate_queue_cap, StreamHub, StreamHubStats, DEFAULT_HZ};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
+
+#[derive(Clone, Default)]
+struct AppState {
+    engine: Engine,
+    lease: LeaseManager,
+    stream: StreamHub,
+}
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -32,7 +47,15 @@ struct ErrorBody {
     error: String,
 }
 
-type ApiError = (StatusCode, Json<ErrorBody>);
+#[derive(Serialize)]
+struct LeaseErrorBody {
+    error: String,
+    code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    holder: Option<LeaseStatus>,
+}
+
+type ApiError = Response;
 type Payload<T> = Result<Json<T>, JsonRejection>;
 
 fn error(status: StatusCode, cause: impl std::fmt::Display) -> ApiError {
@@ -42,6 +65,36 @@ fn error(status: StatusCode, cause: impl std::fmt::Display) -> ApiError {
             error: cause.to_string(),
         }),
     )
+        .into_response()
+}
+
+fn lease_error(e: LeaseError) -> ApiError {
+    let message = e.to_string();
+    let (status, code, holder) = match e {
+        LeaseError::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_input", None),
+        LeaseError::Locked { holder } => (StatusCode::LOCKED, "lease_locked", Some(*holder)),
+        LeaseError::Required { expired, holder } => (
+            StatusCode::FORBIDDEN,
+            if expired {
+                "lease_expired"
+            } else {
+                "lease_required"
+            },
+            Some(*holder),
+        ),
+        LeaseError::Forbidden { holder, .. } => {
+            (StatusCode::FORBIDDEN, "lease_forbidden", Some(*holder))
+        }
+    };
+    (
+        status,
+        Json(LeaseErrorBody {
+            error: message,
+            code,
+            holder,
+        }),
+    )
+        .into_response()
 }
 
 fn input<T>(body: Payload<T>) -> Result<T, ApiError> {
@@ -57,6 +110,24 @@ fn config_error(e: ConfigError) -> ApiError {
         _ => StatusCode::BAD_REQUEST,
     };
     error(status, e)
+}
+
+fn require_lease(
+    lease: &LeaseManager,
+    headers: &HeaderMap,
+    action: &str,
+) -> Result<String, ApiError> {
+    let token = headers
+        .get("x-lease-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let actor = headers
+        .get("x-client-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    lease.verify_control(token, actor, action).map_err(lease_error)
 }
 
 #[derive(Deserialize)]
@@ -93,6 +164,13 @@ struct WriteRegisterRequest {
     timeout_ms: u64,
     address: u16,
     value: u16,
+}
+
+#[derive(Deserialize)]
+struct StreamQuery {
+    hz: Option<u16>,
+    queue_cap: Option<usize>,
+    client_id: Option<String>,
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -167,8 +245,11 @@ async fn handle_test_read(body: Payload<PlcTestConfig>) -> Result<Json<PlcReadRe
 }
 
 async fn handle_test_write(
+    State(state): State<AppState>,
+    headers: HeaderMap,
     body: Payload<WriteRegisterRequest>,
 ) -> Result<Json<PlcReadResult>, ApiError> {
+    let _holder = require_lease(&state.lease, &headers, "plc/test-write")?;
     let req = input(body)?;
     validate_tcp(&req.host, req.port).map_err(config_error)?;
     validate_timeout(req.timeout_ms).map_err(config_error)?;
@@ -195,26 +276,126 @@ fn control_error(e: ControlError) -> ApiError {
 }
 
 async fn start_poll(
-    State(engine): State<Engine>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     body: Payload<PlcTestConfig>,
 ) -> Result<Json<Snapshot>, ApiError> {
+    let _holder = require_lease(&state.lease, &headers, &format!("poll/{id}/start"))?;
     let cfg = input(body)?.normalized().map_err(config_error)?;
-    engine.start(id, cfg).await.map(Json).map_err(control_error)
+    state
+        .engine
+        .start(id, cfg)
+        .await
+        .map(Json)
+        .map_err(control_error)
 }
 
 async fn stop_poll(
-    State(engine): State<Engine>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Snapshot>, ApiError> {
-    engine.stop(&id).await.map(Json).map_err(control_error)
+    let _holder = require_lease(&state.lease, &headers, &format!("poll/{id}/stop"))?;
+    state
+        .engine
+        .stop(&id)
+        .await
+        .map(Json)
+        .map_err(control_error)
 }
 
-async fn poll_status(State(engine): State<Engine>) -> Json<Vec<Snapshot>> {
-    Json(engine.list().await)
+async fn reset_poll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Snapshot>, ApiError> {
+    let _holder = require_lease(&state.lease, &headers, &format!("poll/{id}/reset"))?;
+    state
+        .engine
+        .reset(&id)
+        .await
+        .map(Json)
+        .map_err(control_error)
 }
 
-fn build_router(engine: Engine) -> Router {
+async fn poll_status(State(state): State<AppState>) -> Json<Vec<Snapshot>> {
+    Json(state.engine.list().await)
+}
+
+async fn get_lease(State(state): State<AppState>) -> Json<LeaseStatus> {
+    Json(state.lease.status())
+}
+
+async fn acquire_lease(
+    State(state): State<AppState>,
+    body: Payload<AcquireRequest>,
+) -> Result<Json<LeaseGrant>, ApiError> {
+    let req = input(body)?;
+    state.lease.acquire(req).map(Json).map_err(lease_error)
+}
+
+async fn renew_lease(
+    State(state): State<AppState>,
+    body: Payload<RenewRequest>,
+) -> Result<Json<LeaseGrant>, ApiError> {
+    let req = input(body)?;
+    state.lease.renew(req).map(Json).map_err(lease_error)
+}
+
+async fn release_lease(
+    State(state): State<AppState>,
+    body: Payload<ReleaseRequest>,
+) -> Result<Json<LeaseStatus>, ApiError> {
+    let req = input(body)?;
+    state.lease.release(req).map(Json).map_err(lease_error)
+}
+
+async fn takeover_lease(
+    State(state): State<AppState>,
+    body: Payload<TakeoverRequest>,
+) -> Result<Json<TakeoverGrant>, ApiError> {
+    let req = input(body)?;
+    state.lease.takeover(req).map(Json).map_err(lease_error)
+}
+
+async fn stream_stats(State(state): State<AppState>) -> Json<StreamHubStats> {
+    Json(state.stream.stats())
+}
+
+async fn ws_stream(
+    State(state): State<AppState>,
+    Query(query): Query<StreamQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let hz = query.hz.unwrap_or(DEFAULT_HZ);
+    if !is_valid_hz(hz) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "지원하는 스트리밍 주사율은 10, 30, 60 Hz입니다.",
+        ));
+    }
+    let queue_cap =
+        validate_queue_cap(query.queue_cap).map_err(|msg| error(StatusCode::BAD_REQUEST, msg))?;
+    let client_id = query
+        .client_id
+        .filter(|s| !s.trim().is_empty() && s.len() <= 64)
+        .unwrap_or_else(|| "ws-client".into());
+
+    Ok(ws.on_upgrade(move |socket| {
+        serve_ws(
+            socket,
+            state.engine,
+            state.lease,
+            state.stream,
+            hz,
+            queue_cap,
+            client_id,
+        )
+    }))
+}
+
+fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -232,7 +413,15 @@ fn build_router(engine: Engine) -> Router {
         .route("/api/poll", get(poll_status))
         .route("/api/poll/{id}/start", post(start_poll))
         .route("/api/poll/{id}/stop", post(stop_poll))
-        .with_state(engine);
+        .route("/api/poll/{id}/reset", post(reset_poll))
+        .route("/api/lease", get(get_lease))
+        .route("/api/lease/acquire", post(acquire_lease))
+        .route("/api/lease/renew", post(renew_lease))
+        .route("/api/lease/release", post(release_lease))
+        .route("/api/lease/takeover", post(takeover_lease))
+        .route("/api/ws/stream", get(ws_stream))
+        .route("/api/stream/stats", get(stream_stats))
+        .with_state(state);
 
     let static_dir = PathBuf::from("frontend/dist");
     if static_dir.exists() {
@@ -251,10 +440,11 @@ async fn serve(
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!("PlcConnTester Rust 백엔드 시작: http://{bind_addr}");
 
-    let engine = Engine::default();
+    let state = AppState::default();
+    let engine = state.engine.clone();
     let (closing, closed) = tokio::sync::oneshot::channel::<()>();
     let server = std::future::IntoFuture::into_future(
-        axum::serve(listener, build_router(engine.clone())).with_graceful_shutdown(async {
+        axum::serve(listener, build_router(state)).with_graceful_shutdown(async {
             let _ = closed.await;
         }),
     );

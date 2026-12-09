@@ -160,18 +160,31 @@ def test_backend_end_to_end_with_mock_plc(tmp_path: Path) -> None:
         assert status == 400
         assert "Modbus TCP" in unsupported["error"]
 
-        # 4. 쓰기 후 재읽기
+        # 4. 제어권 미보유 쓰기 차단 확인 후 Lease 획득 -> 쓰기 -> 재읽기
+        write_payload = {
+            "host": "127.0.0.1",
+            "port": plc_port,
+            "unit_id": 1,
+            "timeout_ms": 2000,
+            "address": 0,
+            "value": 888,
+        }
+        status, blocked = _http_json("POST", f"{api_base}/api/plc/test-write", write_payload)
+        assert status == 403 and blocked["code"] == "lease_required"
+
+        status, grant = _http_json(
+            "POST",
+            f"{api_base}/api/lease/acquire",
+            {"client_id": "it-writer", "client_name": "통합테스트", "host_type": "browser"},
+        )
+        assert status == 200 and grant["token"]
+        lease_headers = {"X-Lease-Token": grant["token"], "X-Client-Id": "it-writer"}
+
         status, write_res = _http_json(
             "POST",
             f"{api_base}/api/plc/test-write",
-            {
-                "host": "127.0.0.1",
-                "port": plc_port,
-                "unit_id": 1,
-                "timeout_ms": 2000,
-                "address": 0,
-                "value": 888,
-            },
+            write_payload,
+            headers=lease_headers,
         )
         assert status == 200
         assert write_res["read_succeeded"] is True
@@ -179,6 +192,13 @@ def test_backend_end_to_end_with_mock_plc(tmp_path: Path) -> None:
         status, read_after = _http_json("POST", f"{api_base}/api/plc/test-read", {**cfg_a, "count": 1})
         assert status == 200
         assert read_after["values"] == [888]
+
+        status, released = _http_json(
+            "POST",
+            f"{api_base}/api/lease/release",
+            {"client_id": "it-writer", "token": grant["token"]},
+        )
+        assert status == 200 and released["active"] is False
 
         # 5. 타임아웃 3단계 분리 판정 (연결=True, 프로토콜 응답=False, 읽기=False)
         cfg_timeout = {**cfg_a, "port": delay_plc_port, "timeout_ms": 300}

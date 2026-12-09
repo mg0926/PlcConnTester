@@ -9,8 +9,9 @@
     "preview": "vite preview",
     "test:hosts": "node scripts/smoke-hosts.mjs",
     "test:browser": "node scripts/smoke-hosts.mjs --browser-only",
+    "test:protocol": "node scripts/test-binary-protocol.mjs",
     "check:host": "node scripts/check-host-boundary.mjs",
-    "check": "npm run check:host && svelte-check --tsconfig ./tsconfig.json"
+    "check": "npm run check:host && npm run test:protocol && svelte-check --tsconfig ./tsconfig.json"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^5.0.0",

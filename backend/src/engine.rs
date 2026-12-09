@@ -1,5 +1,7 @@
 //! A registry of independent, single-owner polling sessions. Workers never
 //! acquire the registry lock; an unresponsive device cannot hold up its peers.
+pub(crate) mod wire;
+
 use crate::{
     config::PlcTestConfig,
     plc::{Driver, PlcReadResult},
@@ -11,7 +13,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::Mutex as AsyncMutex,
+    sync::{watch, Mutex as AsyncMutex},
     task::JoinHandle,
     time::{sleep_until, Instant},
 };
@@ -21,41 +23,53 @@ const RETRY_MS: [u64; 3] = [500, 1000, 3000];
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Phase {
+pub(crate) enum Phase {
     Starting,
     Polling,
     Backoff,
     Stopped,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Quality {
+    Init,
+    Good,
+    DisconnectedStale,
+    DeviceError,
+    Stopped,
+}
+
 #[derive(Clone, Serialize)]
-struct Event {
-    at_ms: u64,
-    request_id: u64,
-    message: String,
+pub(crate) struct Event {
+    pub(crate) at_ms: u64,
+    pub(crate) request_id: u64,
+    pub(crate) message: String,
 }
 
 #[derive(Clone, Serialize)]
 pub struct Snapshot {
-    id: String,
-    name: String,
-    protocol: String,
-    running: bool,
-    phase: Phase,
-    poll_interval_ms: u64,
-    request_id: u64,
-    in_flight: bool,
-    successes: u64,
-    failures: u64,
-    backoff_ms: u64,
-    last: Option<PlcReadResult>,
-    last_values: Vec<u16>,
-    last_success_ms: Option<u64>,
-    logs: VecDeque<Event>,
-    logs_dropped: u64,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) protocol: String,
+    pub(crate) running: bool,
+    pub(crate) phase: Phase,
+    pub(crate) quality: Quality,
+    pub(crate) revision: u64,
+    pub(crate) poll_interval_ms: u64,
+    pub(crate) request_id: u64,
+    pub(crate) in_flight: bool,
+    pub(crate) successes: u64,
+    pub(crate) failures: u64,
+    pub(crate) backoff_ms: u64,
+    pub(crate) last: Option<PlcReadResult>,
+    pub(crate) last_values: Vec<u16>,
+    pub(crate) last_success_ms: Option<u64>,
+    pub(crate) logs: VecDeque<Event>,
+    pub(crate) logs_dropped: u64,
 }
 
-fn unix_ms() -> u64 {
+pub(crate) fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -72,6 +86,8 @@ impl Snapshot {
             protocol: cfg.protocol.clone(),
             running: true,
             phase: Phase::Starting,
+            quality: Quality::Init,
+            revision: 1,
             poll_interval_ms: cfg.poll_interval_ms,
             request_id: 0,
             in_flight: false,
@@ -102,12 +118,20 @@ impl Snapshot {
 
     fn finish_read(&mut self, result: PlcReadResult, retry_ms: u64) {
         let now = unix_ms();
+        self.revision = self.revision.saturating_add(1);
         self.in_flight = false;
         self.backoff_ms = retry_ms;
         self.phase = if retry_ms == 0 {
             Phase::Polling
         } else {
             Phase::Backoff
+        };
+        self.quality = if result.read_succeeded {
+            Quality::Good
+        } else if result.protocol_responded {
+            Quality::DeviceError
+        } else {
+            Quality::DisconnectedStale
         };
         let message = if result.read_succeeded {
             self.successes += 1;
@@ -171,9 +195,11 @@ struct Lifetime(View);
 impl Drop for Lifetime {
     fn drop(&mut self) {
         let mut state = lock(&self.0);
+        state.revision = state.revision.saturating_add(1);
         state.running = false;
         state.in_flight = false;
         state.phase = Phase::Stopped;
+        state.quality = Quality::Stopped;
         state.backoff_ms = 0;
         state.log(unix_ms(), "통신 중지".into());
     }
@@ -186,6 +212,7 @@ async fn run(life: Lifetime, cfg: Arc<PlcTestConfig>, mut driver: Driver) {
         let started = Instant::now();
         {
             let mut state = lock(&life.0);
+            state.revision = state.revision.saturating_add(1);
             state.request_id += 1;
             state.in_flight = true;
         }
@@ -216,7 +243,29 @@ async fn run(life: Lifetime, cfg: Arc<PlcTestConfig>, mut driver: Driver) {
 struct Slot {
     cfg: Arc<PlcTestConfig>,
     view: View,
+    encoded: Cache,
     task: JoinHandle<()>,
+}
+
+// Each request has exactly two transitions (begin / complete), then possibly stop.
+// Reset replaces the entire slot and cache, even when reusing the device ID.
+type Stamp = (u64, bool, Phase);
+type Cache = Arc<Mutex<Option<(Stamp, Arc<[u8]>)>>>;
+
+impl Slot {
+    fn spawn(id: String, cfg: Arc<PlcTestConfig>, driver: Driver) -> (Self, Snapshot) {
+        let initial = Snapshot::new(id, &cfg);
+        let view = Arc::new(Mutex::new(initial.clone()));
+        let task = tokio::spawn(run(Lifetime(view.clone()), cfg.clone(), driver));
+        (Self { cfg, view, encoded: Cache::default(), task }, initial)
+    }
+
+    async fn halt(&mut self) {
+        if !self.task.is_finished() {
+            self.task.abort();
+            let _ = (&mut self.task).await;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -225,8 +274,14 @@ struct Registry {
     closing: bool,
 }
 
-#[derive(Clone, Default)]
-pub struct Engine(Arc<AsyncMutex<Registry>>);
+#[derive(Clone)]
+pub struct Engine(Arc<AsyncMutex<Registry>>, watch::Sender<bool>);
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self(Default::default(), watch::channel(false).0)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
@@ -243,6 +298,31 @@ pub enum ControlError {
 }
 
 impl Engine {
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.1.subscribe()
+    }
+
+    /// WS clients share immutable device records. Neither a slow socket nor
+    /// record encoding holds a lock needed to complete a PLC request.
+    pub async fn wire_state(&self) -> BTreeMap<String, Arc<[u8]>> {
+        let slots: Vec<_> = self.0.lock().await.slots.iter()
+            .map(|(id, s)| (id.clone(), s.view.clone(), s.encoded.clone()))
+            .collect();
+        slots.into_iter().map(|(id, view, cache)| {
+            let mut cached = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let snapshot = lock(&view);
+            let stamp = (snapshot.request_id, snapshot.in_flight, snapshot.phase);
+            if let Some((old, bytes)) = cached.as_ref() {
+                if *old == stamp { return (id, bytes.clone()); }
+            }
+            let data = snapshot.clone();
+            drop(snapshot);
+            let bytes: Arc<[u8]> = wire::record(&data).into();
+            *cached = Some((stamp, bytes.clone()));
+            (id, bytes)
+        }).collect()
+    }
+
     pub async fn list(&self) -> Vec<Snapshot> {
         let views: Vec<_> = self
             .0
@@ -278,11 +358,24 @@ impl Engine {
                 };
             }
         }
-        let initial = Snapshot::new(id.clone(), &cfg);
-        let view = Arc::new(Mutex::new(initial.clone()));
-        let cfg = Arc::new(cfg);
-        let task = tokio::spawn(run(Lifetime(view.clone()), cfg.clone(), driver));
-        registry.slots.insert(id, Slot { cfg, view, task });
+        let (slot, initial) = Slot::spawn(id.clone(), Arc::new(cfg), driver);
+        registry.slots.insert(id, slot);
+        Ok(initial)
+    }
+
+    /// Restart the software session with its registered profile. Serializing
+    /// stop/join/replace prevents either generation from polling concurrently.
+    pub async fn reset(&self, id: &str) -> Result<Snapshot, ControlError> {
+        let mut registry = self.0.lock().await;
+        if registry.closing {
+            return Err(ControlError::Closing);
+        }
+        let slot = registry.slots.get_mut(id).ok_or(ControlError::Unknown)?;
+        let cfg = slot.cfg.clone();
+        let driver = Driver::new(&cfg).map_err(ControlError::Unsupported)?;
+        slot.halt().await;
+        let (next, initial) = Slot::spawn(id.to_owned(), cfg, driver);
+        *slot = next;
         Ok(initial)
     }
 
@@ -291,15 +384,13 @@ impl Engine {
         let slot = registry.slots.get_mut(id).ok_or(ControlError::Unknown)?;
         // No worker acquires this control lock. Abort drops an in-flight read
         // and its socket; the acknowledgement is sent only after that drop.
-        if !slot.task.is_finished() {
-            slot.task.abort();
-            let _ = (&mut slot.task).await;
-        }
+        slot.halt().await;
         let snapshot = lock(&slot.view).clone();
         Ok(snapshot)
     }
 
     pub async fn shutdown(&self) {
+        self.1.send_replace(true);
         let slots = {
             let mut registry = self.0.lock().await;
             registry.closing = true;

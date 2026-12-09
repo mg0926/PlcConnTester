@@ -30,9 +30,10 @@ def async_case(fn):
 
 
 class PollApi:
-    def __init__(self, base, catalog):
+    def __init__(self, base, catalog, lease_token: str, client_id: str):
         self.base = base
         self.catalog = catalog
+        self.lease_headers = {"X-Lease-Token": lease_token, "X-Client-Id": client_id}
 
     def config(self, protocol, name, interval, timeout, port=0, seed=1):
         vendor_name = "Mitsubishi Electric" if protocol == MC else "Simulator (내장/가상 PLC)"
@@ -56,7 +57,8 @@ class PollApi:
         pytest.fail(f"{vendor_name}: missing {interface}/{protocol} catalog candidate")
 
     async def call(self, method, path, body=None):
-        status, result = await asyncio.to_thread(_http_json, method, self.base + path, body)
+        headers = self.lease_headers if method == "POST" else None
+        status, result = await asyncio.to_thread(_http_json, method, self.base + path, body, headers)
         assert status == 200, (method, path, status, result)
         return result
 
@@ -104,7 +106,13 @@ def api(tmp_path):
         _wait_for_port("127.0.0.1", port)
         status, catalog = _http_json("GET", base + "/api/catalog")
         assert status == 200
-        yield PollApi(base, catalog)
+        status, grant = _http_json(
+            "POST",
+            base + "/api/lease/acquire",
+            {"client_id": "poll-acceptance", "client_name": "pytest", "host_type": "browser", "ttl_ms": 60000},
+        )
+        assert status == 200 and grant["token"]
+        yield PollApi(base, catalog, grant["token"], "poll-acceptance")
     finally:
         proc.terminate()
         try:

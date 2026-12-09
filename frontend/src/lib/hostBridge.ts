@@ -7,6 +7,7 @@ import { isTauri } from '@tauri-apps/api/core';
 export interface IHostBridge {
   readonly hostType: 'browser' | 'tauri';
   getApiBaseUrl(): string;
+  getWsBaseUrl(): string;
   getDefaultConfigPath(): string;
 }
 
@@ -16,12 +17,18 @@ const backendConfigPath = () => 'configs/default_plc.json';
 const browser: IHostBridge = {
   hostType: 'browser',
   getApiBaseUrl: () => '',
+  getWsBaseUrl: () => {
+    const proto = globalThis.location?.protocol === 'https:' ? 'wss:' : 'ws:';
+    const host = globalThis.location?.host ?? '127.0.0.1:3001';
+    return `${proto}//${host}`;
+  },
   getDefaultConfigPath: backendConfigPath,
 };
 
 const desktop: IHostBridge = {
   hostType: 'tauri',
   getApiBaseUrl: () => 'http://127.0.0.1:3001',
+  getWsBaseUrl: () => 'ws://127.0.0.1:3001',
   getDefaultConfigPath: backendConfigPath,
 };
 

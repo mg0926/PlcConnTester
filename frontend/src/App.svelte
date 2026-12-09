@@ -12,14 +12,20 @@
   import CandidateStatus from './lib/CandidateStatus.svelte';
   import AttemptStages from './lib/AttemptStages.svelte';
   import PollPanel from './lib/PollPanel.svelte';
+  import StreamLeaseBar from './lib/StreamLeaseBar.svelte';
   import { canRead, hasDriver, isInternal, isMc, isModbus, isSerial, newSimulatorConfig, selection } from './lib/catalog';
   import { hostBridge } from './lib/hostBridge';
+  import { LeaseStore } from './lib/leaseStore.svelte';
+  import { TelemetryStreamStore } from './lib/streamStore.svelte';
 
   interface LogEntry {
     timestamp: string;
     action: string;
     result: PlcReadResult;
   }
+
+  const leaseStore = new LeaseStore();
+  const streamStore = new TelemetryStreamStore();
 
   let catalog = $state<VendorEntry[]>([]);
   let configPath = $state(hostBridge.getDefaultConfigPath());
@@ -75,14 +81,17 @@
     busy = true;
     errorMessage = null;
     try {
-      const result = await testWrite({
-        host: config.host,
-        port: config.port,
-        unit_id: config.unit_id,
-        timeout_ms: config.timeout_ms,
-        address: config.address,
-        value: writeValue,
-      });
+      const result = await testWrite(
+        {
+          host: config.host,
+          port: config.port,
+          unit_id: config.unit_id,
+          timeout_ms: config.timeout_ms,
+          address: config.address,
+          value: writeValue,
+        },
+        leaseStore.auth,
+      );
       lastResult = result;
       lastWrite = true;
       logs = [
@@ -97,6 +106,7 @@
         ? `쓰기 성공 (${result.elapsed_ms}ms)`
         : `쓰기 실패: ${result.error ?? '알 수 없는 오류'}`;
     } catch (e) {
+      leaseStore.handleControlError(e);
       errorMessage = e instanceof Error ? e.message : String(e);
     } finally {
       busy = false;
@@ -116,17 +126,28 @@
       busy = false;
     }
   }
-  onMount(() => { void loadCatalog(); });
+
+  onMount(() => {
+    const stopLease = leaseStore.start();
+    const stopStream = streamStore.start(leaseStore.clientId);
+    void loadCatalog();
+    return () => {
+      stopStream();
+      stopLease();
+    };
+  });
 </script>
 
 <main class="container">
   <header class="header">
     <div>
       <h1>PlcConnTester</h1>
-      <p class="subtitle">PLC 연결 테스트 · 장비별 폴링 및 3단계 통신 판정</p>
+      <p class="subtitle">PLC 연결 테스트 · 바이너리 스트리밍, 단일 제어권 및 3단계 통신 판정</p>
     </div>
     <div class="status-pill">{statusMessage}</div>
   </header>
+
+  <StreamLeaseBar stream={streamStore} lease={leaseStore} />
 
   {#if errorMessage}
     <div class="alert-error">{errorMessage}</div>
@@ -157,7 +178,9 @@
           <button class="primary" onclick={handleTestRead} disabled={busy}>1회 읽기 실행</button>
           {#if isModbus(config)}
             <input type="number" aria-label="쓸 값" bind:value={writeValue} min="0" max="65535" class="small-input" />
-            <button onclick={handleTestWrite} disabled={busy || !validWrite}>단일 레지스터 쓰기 (FC 06)</button>
+            <button onclick={handleTestWrite} disabled={busy || !validWrite || !leaseStore.isHolder}>
+              단일 레지스터 쓰기 (FC 06)
+            </button>
           {/if}
         </div>
       {:else if isMc(config)}
@@ -174,7 +197,7 @@
       onapply={applyConfig} ondismiss={() => editing = false} />
   {/if}
 
-  <PollPanel {config} />
+  <PollPanel {config} stream={streamStore} lease={leaseStore} />
 
   {#if lastResult}
     <section class="card">

@@ -2,17 +2,31 @@
   import type { PollSnapshot } from './api';
   import AttemptStages from './AttemptStages.svelte';
 
-  let { device, stale, pending, onstop }: {
-    device: PollSnapshot; stale: boolean; pending: boolean; onstop: (id: string) => void;
+  let { device, stale, pending, canControl, onstop, onreset }: {
+    device: PollSnapshot;
+    stale: boolean;
+    pending: boolean;
+    canControl: boolean;
+    onstop: (id: string) => void;
+    onreset: (id: string) => void;
   } = $props();
+
   const phases = { starting: '시작 중', polling: '폴링 중', backoff: '재연결 대기', stopped: '중지됨' };
+  const qualities = {
+    init: '초기화',
+    good: '정상',
+    disconnected_stale: '연결 끊김 · 이전 값 보존',
+    device_error: '장비 오류',
+    stopped: '중지됨',
+  };
   let showLogs = $state(false);
   let internal = $derived(device.protocol === 'Seeded simulator');
   let phase = $derived(!device.running ? 'stopped' : device.phase);
-  let connection = $derived(stale ? '백엔드 확인 불가' : phase === 'stopped' ? '중지됨' :
+  let quality = $derived(device.quality ?? (phase === 'stopped' ? 'stopped' : device.last?.read_succeeded ? 'good' : 'init'));
+  let connection = $derived(stale ? '스트림 확인 불가' : phase === 'stopped' ? '중지됨' :
     phase === 'backoff' ? '비활성 · 재연결 대기' :
     phase === 'polling' && device.last?.connected ? '활성' : '확인 중');
-  let historic = $derived(stale || phase !== 'polling' || !device.last?.read_succeeded);
+  let historic = $derived(stale || quality !== 'good' || phase !== 'polling' || !device.last?.read_succeeded);
   const clock = new Intl.DateTimeFormat('ko-KR', {
     year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit',
     minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hour12: false,
@@ -21,8 +35,15 @@
 
 <article aria-label={`장비 ${device.id}`}>
   <div class="top">
-    <div><h3>{device.name}</h3> <code>{device.id}</code> · {device.protocol}</div>
-    <button onclick={() => onstop(device.id)} disabled={pending || !device.running}>폴링 중지</button>
+    <div>
+      <h3>{device.name}</h3>
+      <code>{device.id}</code> · {device.protocol}
+      <span class={`quality ${quality}`}>{qualities[quality]}</span>
+    </div>
+    <div class="btn-group">
+      <button onclick={() => onreset(device.id)} disabled={pending || !canControl || !device.running}>세션 리셋</button>
+      <button onclick={() => onstop(device.id)} disabled={pending || !canControl || !device.running}>폴링 중지</button>
+    </div>
   </div>
   <div class="summary">
     {stale ? '마지막 확인 상태' : '수집 상태'}: {phases[phase]}
@@ -58,6 +79,11 @@
   h3 { margin: 0 0 .25rem; font-size: 1rem; }
   code, .meta, details { color: #cbd5e1; font-size: .85rem; }
   .top { display: flex; align-items: flex-start; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
+  .btn-group { display: flex; gap: .4rem; flex-wrap: wrap; }
+  .quality { display: inline-block; margin-left: .4rem; padding: 1px 7px; border-radius: 999px; font-size: .75rem; font-weight: 700; }
+  .quality.good { background: #14532d; color: #bbf7d0; }
+  .quality.disconnected_stale, .quality.device_error { background: #450a0a; color: #fecaca; }
+  .quality.init, .quality.stopped { background: #334155; color: #e2e8f0; }
   .summary { color: #bfdbfe; }
   .values { background: #0f172a; padding: .55rem; border-radius: 4px; }
   .historic { color: #fde68a; }

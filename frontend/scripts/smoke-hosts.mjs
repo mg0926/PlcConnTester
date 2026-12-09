@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { access, copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
-import { createServer } from 'node:net';
+import { connect as tcpConnect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -187,16 +187,18 @@ async function checkBrowser(page, url, catalog, directory) {
 
 const listener = createServer();
 await new Promise((ok, fail) => listener.once('error', fail).listen(0, '127.0.0.1', ok));
-const bind = `127.0.0.1:${listener.address().port}`;
+const backendPort = listener.address().port;
+const bind = `127.0.0.1:${backendPort}`;
 const api = `http://${bind}`;
 await new Promise(ok => listener.close(ok));
 const profile = await mkdtemp(join(tmpdir(), 'plc-webview2-'));
 let edge, desktop, core;
-// Relay the release window's two read-only startup requests to the real Rust API.
+// Relay the release window's read-only startup requests and binary WebSocket stream to the real Rust API.
 // This also verifies that the installed WebView did not use the browser's relative URL.
-let desktopCatalog, desktopPoll;
+let desktopCatalog, desktopPoll, desktopLease, desktopWsConnected = false;
+const relaySockets = new Set();
 const relay = httpServer(async (req, res) => {
-  if (req.method !== 'GET' || !['/api/catalog', '/api/poll'].includes(req.url) ||
+  if (req.method !== 'GET' || !['/api/catalog', '/api/poll', '/api/lease'].includes(req.url) ||
       req.headers.origin !== 'http://tauri.localhost') {
     res.writeHead(404).end();
     return;
@@ -211,13 +213,41 @@ const relay = httpServer(async (req, res) => {
     }).end(body, () => {
       if (upstream.ok && (origin === '*' || origin === req.headers.origin)) {
         if (req.url === '/api/catalog') desktopCatalog = JSON.parse(body);
-        else desktopPoll = JSON.parse(body);
+        else if (req.url === '/api/poll') desktopPoll = JSON.parse(body);
+        else if (req.url === '/api/lease') desktopLease = JSON.parse(body);
       }
     });
   } catch {
     res.writeHead(502).end();
   }
 });
+relay.on('upgrade', (req, clientSocket, head) => {
+  if (!req.url?.startsWith('/api/ws/stream') || req.headers.origin !== 'http://tauri.localhost') {
+    clientSocket.destroy();
+    return;
+  }
+  relaySockets.add(clientSocket);
+  const upstream = tcpConnect(backendPort, '127.0.0.1', () => {
+    desktopWsConnected = true;
+    const rawHeaders = Object.entries(req.headers).map(([k, v]) => `${k}: ${v}`).join('\r\n');
+    upstream.write(`${req.method} ${req.url} HTTP/1.1\r\n${rawHeaders}\r\n\r\n`);
+    if (head?.length) upstream.write(head);
+    upstream.pipe(clientSocket);
+    clientSocket.pipe(upstream);
+  });
+  relaySockets.add(upstream);
+  const cleanup = () => {
+    relaySockets.delete(clientSocket);
+    relaySockets.delete(upstream);
+    clientSocket.destroy();
+    upstream.destroy();
+  };
+  upstream.on('error', cleanup);
+  clientSocket.on('error', cleanup);
+  upstream.on('close', cleanup);
+  clientSocket.on('close', cleanup);
+});
+
 try {
   if (!browserOnly) await new Promise((ok, fail) => relay.once('error', fail).listen(3001, '127.0.0.1', ok));
   const testBackend = join(profile, 'plc-conn-tester-backend.exe');
@@ -234,19 +264,22 @@ try {
   if (!browserOnly) {
     desktop = spawn(exe, [], { env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: profile }, stdio: 'inherit' });
     const deadline = Date.now() + 30000;
-    while ((!desktopCatalog || !desktopPoll) && Date.now() < deadline && desktop.exitCode === null) {
+    while ((!desktopCatalog || !desktopPoll || !desktopLease || !desktopWsConnected) && Date.now() < deadline && desktop.exitCode === null) {
       await delay(200);
     }
     assert.ok(desktopCatalog, '릴리스 WebView2의 내장 SPA에서 REST 카탈로그 요청이 오지 않았습니다.');
     assert.deepEqual(desktopCatalog, catalog);
+    assert.ok(desktopLease, '릴리스 WebView2에서 제어권(Lease) 상태 조회 요청이 오지 않았습니다.');
+    assert.ok(desktopWsConnected, '릴리스 WebView2에서 바이너리 WebSocket 스트림 연결이 오지 않았습니다.');
     assert.ok(desktopPoll?.some(device => device.id === 'mc-B' && device.phase === 'stopped'),
       '릴리스 WebView2가 브라우저에서 제어한 장비의 중앙 상태를 수신해야 합니다.');
     assert.deepEqual(desktopPoll, await (await fetch(`${api}/api/poll`)).json());
   }
-  console.log(`Edge 설정·폴링 통합 및 콘솔 정상${browserOnly ? '' : ` / 릴리스 Tauri 출처에서 Rust 카탈로그 ${catalog.length}개 항목 수신`}`);
+  console.log(`Edge 설정·스트림·제어권·폴링 통합 및 콘솔 정상${browserOnly ? '' : ` / 릴리스 Tauri 출처에서 카탈로그 ${catalog.length}개·바이너리 WS·Lease 확인`}`);
 } finally {
   desktop?.kill();
   core?.kill();
+  for (const s of relaySockets) s.destroy();
   if (relay.listening) relay.close();
   await edge?.close();
   await rm(profile, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });

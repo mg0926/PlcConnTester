@@ -77,3 +77,31 @@ async fn acknowledged_stop_cancels_a_read_before_its_deadline() -> TestResult {
     .await??;
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn reset_restarts_session_and_wire_state_caches_unchanged_records() -> TestResult {
+    let engine = Engine::default();
+    let cfg = simulator()?;
+    engine.start("sim".into(), cfg).await?;
+    tokio::task::yield_now().await;
+
+    let first = engine.wire_state().await;
+    let second = engine.wire_state().await;
+    assert_eq!(first.len(), 1);
+    assert!(Arc::ptr_eq(&first["sim"], &second["sim"]));
+
+    tokio::time::advance(Duration::from_millis(25)).await;
+    tokio::task::yield_now().await;
+    let third = engine.wire_state().await;
+    assert!(!Arc::ptr_eq(&second["sim"], &third["sim"]));
+
+    let reset = engine.reset("sim").await?;
+    assert!(reset.running);
+    assert_eq!(reset.request_id, 0);
+    assert_eq!(reset.successes, 0);
+    let after_reset = engine.wire_state().await;
+    assert!(!Arc::ptr_eq(&third["sim"], &after_reset["sim"]));
+
+    engine.shutdown().await;
+    Ok(())
+}

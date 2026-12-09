@@ -1,55 +1,40 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { fetchPolls, startPoll, stopPoll, type PlcTestConfig, type PollSnapshot } from './api';
+  import { resetPoll, startPoll, stopPoll, type PlcTestConfig } from './api';
   import { canRead } from './catalog';
+  import type { LeaseStore } from './leaseStore.svelte';
   import PollDevice from './PollDevice.svelte';
+  import type { TelemetryStreamStore } from './streamStore.svelte';
 
-  let { config }: { config: PlcTestConfig | null } = $props();
+  let { config, stream, lease }: {
+    config: PlcTestConfig | null;
+    stream: TelemetryStreamStore;
+    lease: LeaseStore;
+  } = $props();
+
   let id = $state('plc-1');
   let validId = $derived(/^[A-Za-z0-9_-]{1,64}$/.test(id));
-  let devices = $state.raw<PollSnapshot[]>([]);
   let pending = $state<string[]>([]);
-  let listError = $state('');
   let actionError = $state('');
-  let loaded = $state(false);
-  let version = 0;
+  let streamStale = $derived(stream.connectionState !== 'connected' || !stream.hasFullSnapshot);
   const reason = (e: unknown) => e instanceof Error ? e.message : String(e);
 
-  onMount(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const lifetime = new AbortController();
-    async function refresh() {
-      const observed = version;
-      try {
-        const list = await fetchPolls(AbortSignal.any([lifetime.signal, AbortSignal.timeout(4000)]));
-        // A slower list response must not undo the snapshot returned by a newer start/stop.
-        if (active && observed === version) {
-          devices = list;
-          listError = '';
-          loaded = true;
-        }
-      } catch (e) {
-        if (active) listError = reason(e);
-      } finally {
-        if (active) timer = setTimeout(refresh, 750);
-      }
-    }
-    void refresh();
-    return () => { active = false; clearTimeout(timer); lifetime.abort(); };
-  });
-
-  async function change(target: string, start: boolean) {
-    if (pending.includes(target) || (start && (!validId || !config || !canRead(config)))) return;
+  async function change(target: string, action: 'start' | 'stop' | 'reset') {
+    if (pending.includes(target)) return;
+    if (action === 'start' && (!validId || !config || !canRead(config))) return;
     pending = [...pending, target];
     actionError = '';
     try {
-      const snapshot = start && config ? await startPoll(target, config) : await stopPoll(target);
-      version++;
-      devices = devices.some(d => d.id === target) ?
-        devices.map(d => d.id === target ? snapshot : d) : [...devices, snapshot];
+      const snapshot =
+        action === 'start' && config
+          ? await startPoll(target, config, lease.auth)
+          : action === 'reset'
+            ? await resetPoll(target, lease.auth)
+            : await stopPoll(target, lease.auth);
+      stream.applyRestSnapshot(snapshot);
     } catch (e) {
-      actionError = `${target} ${start ? '시작' : '중지'} 실패: ${reason(e)}`;
+      lease.handleControlError(e);
+      const verb = action === 'start' ? '시작' : action === 'reset' ? '리셋' : '중지';
+      actionError = `${target} ${verb} 실패: ${reason(e)}`;
     } finally {
       pending = pending.filter(value => value !== target);
     }
@@ -57,22 +42,37 @@
 </script>
 
 <section aria-label="장비 폴링">
-  <h2>장비별 폴링</h2>
-  <p>활성 설정으로 장비를 시작합니다. 설정 창을 바꿔도 실행 중인 장비의 설정은 바뀌지 않습니다.</p>
+  <h2>장비별 폴링 (바이너리 실시간 스트림)</h2>
+  <p>활성 설정으로 장비를 시작합니다. 설정 창을 바꿔도 실행 중인 장비의 설정은 바뀌지 않으며, 제어는 단일 제어권 보유 세션에서만 허용됩니다.</p>
   <div class="controls">
     <label>장비 ID <input type="text" bind:value={id} aria-describedby="id-hint" aria-invalid={!validId} /></label>
-    <button class="primary" disabled={!validId || !config || !canRead(config) || pending.includes(id)}
-      onclick={() => change(id, true)}>폴링 시작</button>
+    <button
+      class="primary"
+      disabled={!validId || !config || !canRead(config) || !lease.isHolder || pending.includes(id)}
+      onclick={() => change(id, 'start')}
+    >
+      폴링 시작
+    </button>
     <span id="id-hint">영문, 숫자, - 또는 _ (1~64자)</span>
+    {#if !lease.isHolder}
+      <span class="readonly-hint">제어권 획득 후 시작/중지/리셋 가능</span>
+    {/if}
   </div>
   {#if actionError}<div role="alert">{actionError}</div>{/if}
-  {#if listError}
-    <div role="status" class="stale">폴링 상태 갱신 불가 · 자동 재시도 중. 표시된 기록은 현재 상태가 아닙니다. ({listError})</div>
+  {#if streamStale && stream.framesReceived > 0}
+    <div role="status" class="stale">바이너리 스트림 재연결 중 · 표시된 기록은 마지막 수신 스냅샷입니다.</div>
   {/if}
-  {#each devices as device (device.id)}
-    <PollDevice {device} stale={Boolean(listError)} pending={pending.includes(device.id)} onstop={target => change(target, false)} />
+  {#each stream.devices as device (device.id)}
+    <PollDevice
+      {device}
+      stale={streamStale}
+      pending={pending.includes(device.id)}
+      canControl={lease.isHolder}
+      onstop={target => change(target, 'stop')}
+      onreset={target => change(target, 'reset')}
+    />
   {:else}
-    {#if !listError}<p>{loaded ? '등록된 폴링 장비가 없습니다.' : '장비 상태를 불러오는 중입니다.'}</p>{/if}
+    <p>{stream.hasFullSnapshot ? '등록된 폴링 장비가 없습니다.' : '실시간 바이너리 스냅샷을 수신하는 중입니다.'}</p>
   {/each}
 </section>
 
@@ -82,6 +82,6 @@
   p, #id-hint { color: #cbd5e1; font-size: .88rem; margin: 0; }
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
   input { max-width: 12rem; }
-  .stale { color: #fde68a; overflow-wrap: anywhere; }
+  .stale, .readonly-hint { color: #fde68a; font-size: .85rem; overflow-wrap: anywhere; }
   [role="alert"] { color: #fecaca; overflow-wrap: anywhere; }
 </style>

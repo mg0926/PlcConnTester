@@ -37,11 +37,13 @@ async function fixtureStation() {
 export async function checkPolling({ page, url, catalog, directory, active, dialog, open, submit, field, select, expectedHttpErrors }) {
   const station = await fixtureStation();
   try {
+    const streamBar = page.getByRole('region', { name: '실시간 스트림 및 제어권' });
     const panel = page.getByRole('region', { name: '장비 폴링' });
     const id = panel.getByRole('textbox', { name: '장비 ID' });
     const start = panel.getByRole('button', { name: '폴링 시작' });
     const unit = key => panel.getByRole('article', { name: `장비 ${key}`, exact: true });
     const stop = key => unit(key).getByRole('button', { name: '폴링 중지' });
+    const resetBtn = key => unit(key).getByRole('button', { name: '세션 리셋' });
     const post = async (endpoint, click, status = 200) => {
       const [response] = await Promise.all([
         page.waitForResponse(r => r.url() === `${url}/api/${endpoint}` && r.request().method() === 'POST'),
@@ -52,16 +54,36 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
       return response.json();
     };
 
+    // 1. 바이너리 WebSocket 연결 및 주사율(10 / 30 / 60Hz) 협상 확인
+    await streamBar.getByText('바이너리 스트림 연결됨', { exact: true }).waitFor();
+    await streamBar.getByText(/협상 30Hz/).waitFor();
+    await streamBar.getByRole('button', { name: '10Hz', exact: true }).click();
+    await streamBar.getByText(/협상 10Hz/).waitFor();
+    await streamBar.getByRole('button', { name: '60Hz', exact: true }).click();
+    await streamBar.getByText(/협상 60Hz/).waitFor();
+    await streamBar.getByRole('button', { name: '30Hz', exact: true }).click();
+    await streamBar.getByText(/협상 30Hz/).waitFor();
+
+    // 2. 제어권 미보유 시 쓰기·시작 비활성화 확인 -> 제어권 획득
+    await streamBar.getByText('읽기 전용 · 제어권 미할당', { exact: true }).waitFor();
+    assert.ok(await start.isDisabled());
+
     await open();
     await dialog.getByRole('button', { name: '새로 만들기' }).click();
     await field('spinbutton', 'TCP 포트').fill(`${station.port}`);
     await submit('적용', 'validate');
+    assert.ok(await active.getByRole('button', { name: /레지스터 쓰기/ }).isDisabled());
+
+    await post('lease/acquire', () => streamBar.getByRole('button', { name: '제어권 획득', exact: true }).click());
+    await streamBar.getByText('제어권 보유 중', { exact: true }).waitFor();
+
     station.setMode('echo-write');
     await active.getByRole('spinbutton', { name: '쓸 값' }).fill('4321');
     const written = await post('plc/test-write', () => active.getByRole('button', { name: /레지스터 쓰기/ }).click());
     assert.ok(written.read_succeeded);
     await page.getByText('3. 데이터 쓰기: 성공', { exact: true }).waitFor();
     station.setMode('values');
+
     await open();
     const simulator = catalog.find(v => v.vendor.startsWith('Simulator'));
     assert.equal(simulator.series_list[0].series, 'Mock Modbus TCP Server');
@@ -129,6 +151,7 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     await wire.getByText('3. 데이터 읽기: 성공', { exact: true }).waitFor();
     await wire.getByText(/마지막 성공 값: \[4660, 43981\]/).waitFor();
     await wire.getByText(/TCP 소켓: 활성/).waitFor();
+    await wire.getByText('정상', { exact: true }).waitFor();
 
     station.setMode('error');
     await wire.getByText('3. 데이터 읽기: 실패', { exact: true }).waitFor();
@@ -139,6 +162,7 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     const lastSuccess = await wire.locator('.values time').getAttribute('datetime');
     station.setMode('silent');
     await wire.getByText(/TCP 소켓: 비활성 · 재연결 대기/).waitFor();
+    await wire.getByText('연결 끊김 · 이전 값 보존', { exact: true }).waitFor();
     await wire.getByText('1. TCP 연결: 성공', { exact: true }).waitFor();
     await wire.getByText('2. 프로토콜 응답: 미수신', { exact: true }).waitFor();
     assert.equal(await wire.locator('.values time').getAttribute('datetime'), lastSuccess);
@@ -147,19 +171,16 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     const list = await (await fetch(`${url}/api/poll`)).json();
     assert.ok(list.find(item => item.id === 'sim_A-1').successes > alreadyRunning.successes);
 
-    const offline = async route => {
-      expectedHttpErrors.push({ url: route.request().url(), status: 503 });
-      await route.fulfill({ status: 503, json: { error: '상태 서비스 일시 중단' } });
-    };
-    await page.route('**/api/poll', offline);
-    await panel.getByRole('status').filter({ hasText: '폴링 상태 갱신 불가' }).waitFor();
-    await sim.getByText(/백엔드 확인 불가/).waitFor();
-    await wire.getByText(/마지막 성공 값: \[4660, 43981\]/).waitFor();
-    await page.unroute('**/api/poll', offline);
-    await sim.getByText(/내부 세션 \(네트워크 미사용\): 활성/).waitFor();
+    // FullSnapshot 재동기화 버튼 및 세션 리셋 검증
+    await streamBar.getByRole('button', { name: 'FullSnapshot 재동기화', exact: true }).click();
+    await streamBar.getByText(/FullSnapshot/).waitFor();
 
     station.setMode('values');
     await wire.getByText('3. 데이터 읽기: 성공', { exact: true }).waitFor();
+    const resetSnap = await post('poll/mc-B/reset', () => resetBtn('mc-B').click());
+    assert.equal(resetSnap.running, true);
+    await wire.getByText('3. 데이터 읽기: 성공', { exact: true }).waitFor();
+
     const stopped = await end('mc-B');
     assert.equal(stopped.running, false);
     await wire.getByText(/TCP 소켓: 중지됨/).waitFor();
@@ -171,8 +192,7 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     await sim.getByText('1. TCP 연결: 성공', { exact: true }).waitFor();
     await end('sim_A-1');
 
-    // Stage-one profiles allowed coils for MC catalog entries without a driver. Preserve
-    // the saved selection, explain why it can't run, and let the operator repair the draft.
+    // Stage-one profiles allowed coils for MC catalog entries without a driver.
     const old = { ...mc, read_function: 'coils' };
     delete old.seed;
     delete old.poll_interval_ms;
@@ -192,11 +212,27 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     await submit('적용', 'validate');
     assert.ok(await start.isEnabled());
 
-    // Both rows survive a page reload; opening a new UI must never start devices.
+    // 3. 제어권 반납 -> 타 세션 획득 -> 관리자 강제 인계 -> 반납 검증
+    await post('lease/release', () => streamBar.getByRole('button', { name: '제어권 반납', exact: true }).click());
+    await streamBar.getByText('읽기 전용 · 제어권 미할당', { exact: true }).waitFor();
+    assert.ok(await start.isDisabled());
+
+    const otherRes = await fetch(`${url}/api/lease/acquire`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_id: 'other-op', client_name: '외부 운영자', host_type: 'tauri' }),
+    });
+    assert.equal(otherRes.status, 200);
+    await streamBar.getByText('읽기 전용 · 타 세션 제어 중', { exact: true }).waitFor();
+    await post('lease/takeover', () => streamBar.getByRole('button', { name: '관리자 강제 인계', exact: true }).click());
+    await streamBar.getByText('제어권 보유 중', { exact: true }).waitFor();
+    await post('lease/release', () => streamBar.getByRole('button', { name: '제어권 반납', exact: true }).click());
+
+    // Both rows survive a page reload via binary FullSnapshot; opening a new UI must never start devices.
     await page.reload();
+    await streamBar.getByText('바이너리 스트림 연결됨', { exact: true }).waitFor();
     await sim.getByText(/TCP 소켓: 중지됨/).waitFor();
     await wire.getByText(/TCP 소켓: 중지됨/).waitFor();
-
   } finally {
     await station.close();
   }
