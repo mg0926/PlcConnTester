@@ -17,6 +17,16 @@ fn poll_once<F: Future>(f: Pin<&mut F>) -> Poll<F::Output> {
     f.poll(&mut Context::from_waker(Waker::noop()))
 }
 
+// Do not let a regression (e.g. sending B down the stale connection) leave
+// the peer waiting indefinitely, or let Tokio auto-advance past this tick.
+fn ready_this_tick<F: Future>(f: F) -> F::Output {
+    match poll_once(std::pin::pin!(f)) {
+        Poll::Ready(value) => Some(value),
+        Poll::Pending => None,
+    }
+    .expect("해당 논리 틱에 결과가 준비되어야 합니다.")
+}
+
 async fn at(start: Instant, tick: u64) {
     let target = start + Duration::from_millis(tick * TICK_MS);
     assert!(Instant::now() <= target);
@@ -51,18 +61,18 @@ fn request(wire: Wire, id: u16) -> Box<dyn Frame> {
 
 // MC 3E has no wire transaction ID. Use distinct D addresses to identify
 // requests in the trace, *not* a made-up request ID in the response.
-async fn received_id(peer: &mut DuplexStream, wire: Wire) -> u16 {
+fn received_id(peer: &mut DuplexStream, wire: Wire) -> u16 {
     match wire {
         Wire::Modbus => {
             let mut r = [0; 12];
-            peer.read_exact(&mut r).await.unwrap();
+            ready_this_tick(peer.read_exact(&mut r)).unwrap();
             assert_eq!(r[7], 3);
             assert_eq!(r[..2], r[8..10]);
             u16::from_be_bytes([r[0], r[1]])
         }
         Wire::Mc3e => {
             let mut r = [0; 21];
-            peer.read_exact(&mut r).await.unwrap();
+            ready_this_tick(peer.read_exact(&mut r)).unwrap();
             assert_eq!(r[11..15], [1, 4, 0, 0]);
             assert_eq!(r[17..21], [0, 0xA8, 1, 0]);
             u16::from_le_bytes([r[15], r[16]])
@@ -114,7 +124,7 @@ async fn scenario(wire: Wire, arrive_a: u64, send_b: bool, seed: u16) -> Trace {
     let ra = request(wire, 1);
     let mut a = Box::pin(session.poll(&*ra, start, timeout, ready(Ok(a))));
     assert!(poll_once(a.as_mut()).is_pending());
-    let aid = received_id(&mut old_peer, wire).await;
+    let aid = received_id(&mut old_peer, wire);
     log(&mut trace, start, Event::Sent(aid, 5));
 
     at(start, arrive_a.min(5)).await;
@@ -124,9 +134,9 @@ async fn scenario(wire: Wire, arrive_a: u64, send_b: bool, seed: u16) -> Trace {
         // we poll the client. A timeout-only path with no attempted reply fails.
         old_peer.write_all(&payload).await.unwrap();
     }
-    terminal(&mut trace, start, aid, a.await);
+    terminal(&mut trace, start, aid, ready_this_tick(a));
     if arrive_a == 5 {
-        assert_eq!(old_peer.read(&mut [0]).await.unwrap(), 0); // session closed despite ready frame
+        assert_eq!(ready_this_tick(old_peer.read(&mut [0])).unwrap(), 0); // session closed despite ready frame
         log(&mut trace, start, Event::Discarded(aid));
     }
     if send_b {
@@ -135,7 +145,7 @@ async fn scenario(wire: Wire, arrive_a: u64, send_b: bool, seed: u16) -> Trace {
         let (b, mut fresh_peer) = duplex(512);
         let mut b = Box::pin(session.poll(&*rb, Instant::now(), timeout, ready(Ok(b))));
         assert!(poll_once(b.as_mut()).is_pending());
-        let bid = received_id(&mut fresh_peer, wire).await;
+        let bid = received_id(&mut fresh_peer, wire);
         log(&mut trace, start, Event::Sent(bid, 11));
         at(start, 7).await;
         let stale = old_peer.write_all(&payload).await.unwrap_err();
@@ -147,7 +157,7 @@ async fn scenario(wire: Wire, arrive_a: u64, send_b: bool, seed: u16) -> Trace {
             .write_all(&reply(wire, bid, !seed))
             .await
             .unwrap();
-        terminal(&mut trace, start, bid, b.await);
+        terminal(&mut trace, start, bid, ready_this_tick(b));
     } else if arrive_a == 7 {
         at(start, 7).await;
         let stale = old_peer.write_all(&payload).await.unwrap_err();
@@ -211,14 +221,14 @@ async fn connection_header_and_body_share_one_budget() {
     assert!(poll_once(poll.as_mut()).is_pending());
     at(start, 2).await;
     assert!(poll_once(poll.as_mut()).is_pending());
-    assert_eq!(received_id(&mut peer, Wire::Mc3e).await, 1);
+    assert_eq!(received_id(&mut peer, Wire::Mc3e), 1);
     at(start, 4).await;
     let full = reply(Wire::Mc3e, 1, 0x1234);
     peer.write_all(&full[..11]).await.unwrap(); // complete header and partial body
     assert!(poll_once(poll.as_mut()).is_pending());
     at(start, 5).await;
     peer.write_all(&full[11..]).await.unwrap();
-    let r = poll.await;
+    let r = ready_this_tick(poll);
     assert!(r.connected && !r.protocol_responded && !r.read_succeeded);
     assert_eq!(r.elapsed_ms, 5 * TICK_MS);
     assert!(r.error.unwrap().contains("타임아웃"));
