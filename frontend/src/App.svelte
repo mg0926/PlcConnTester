@@ -13,10 +13,15 @@
   import AttemptStages from './lib/AttemptStages.svelte';
   import PollPanel from './lib/PollPanel.svelte';
   import StreamLeaseBar from './lib/StreamLeaseBar.svelte';
+  import TierControlBar from './lib/TierControlBar.svelte';
+  import AgvViewport from './lib/AgvViewport.svelte';
+  import AlarmVirtualTable from './lib/AlarmVirtualTable.svelte';
   import { canRead, hasDriver, isInternal, isMc, isModbus, isSerial, newSimulatorConfig, selection } from './lib/catalog';
   import { hostBridge } from './lib/hostBridge';
+  import { AlarmStore } from './lib/alarmStore.svelte';
   import { LeaseStore } from './lib/leaseStore.svelte';
   import { TelemetryStreamStore } from './lib/streamStore.svelte';
+  import { TierStore } from './lib/tierStore.svelte';
 
   interface LogEntry {
     timestamp: string;
@@ -26,6 +31,8 @@
 
   const leaseStore = new LeaseStore();
   const streamStore = new TelemetryStreamStore();
+  const alarmStore = new AlarmStore();
+  const tierStore = new TierStore();
 
   let catalog = $state<VendorEntry[]>([]);
   let configPath = $state(hostBridge.getDefaultConfigPath());
@@ -130,8 +137,14 @@
   onMount(() => {
     const stopLease = leaseStore.start();
     const stopStream = streamStore.start(leaseStore.clientId);
+    const stopAlarmFeed = streamStore.onDevicesUpdated((devices, serverTsMs) => {
+      alarmStore.ingestDevices(devices, serverTsMs);
+    });
+    const stopTier = tierStore.start(streamStore, alarmStore);
     void loadCatalog();
     return () => {
+      stopTier();
+      stopAlarmFeed();
       stopStream();
       stopLease();
     };
@@ -142,12 +155,13 @@
   <header class="header">
     <div>
       <h1>PlcConnTester</h1>
-      <p class="subtitle">PLC 연결 테스트 · 바이너리 스트리밍, 단일 제어권 및 3단계 통신 판정</p>
+      <p class="subtitle">PLC 연결 테스트 · 실시간 운영 화면, AGV 뷰포트, 가상 스크롤 알람 및 성능 Tier</p>
     </div>
     <div class="status-pill">{statusMessage}</div>
   </header>
 
   <StreamLeaseBar stream={streamStore} lease={leaseStore} />
+  <TierControlBar tier={tierStore} />
 
   {#if errorMessage}
     <div class="alert-error">{errorMessage}</div>
@@ -198,6 +212,10 @@
   {/if}
 
   <PollPanel {config} stream={streamStore} lease={leaseStore} />
+
+  <AgvViewport stream={streamStore} tier={tierStore} />
+
+  <AlarmVirtualTable alarms={alarmStore} />
 
   {#if lastResult}
     <section class="card">

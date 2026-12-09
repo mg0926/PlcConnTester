@@ -175,6 +175,44 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     await streamBar.getByRole('button', { name: 'FullSnapshot 재동기화', exact: true }).click();
     await streamBar.getByText(/FullSnapshot/).waitFor();
 
+    // 4단계 OPS-VIEW: Canvas 2D 뷰포트, 노드 선택, 가상 스크롤 알람 표(10,000건 이상) 검증
+    const viewport = page.getByRole('region', { name: '설비 및 AGV 상태 뷰포트' });
+    const canvasBox = await viewport.locator('canvas').boundingBox();
+    assert.ok(canvasBox && canvasBox.width >= 240 && canvasBox.height >= 200, 'Canvas 2D 뷰포트가 정상 크기로 렌더링되어야 합니다.');
+    await viewport.getByRole('button', { name: 'mc-B', exact: true }).click();
+    const inspector = viewport.getByRole('complementary', { name: '선택 장비 상세 레지스터' });
+    await inspector.getByText('4660', { exact: true }).waitFor();
+
+    const alarmSection = page.getByRole('region', { name: '실시간 알람 표' });
+    await alarmSection.getByText(/0xC051|COMM_TIMEOUT|COMM_DISCONNECTED/).first().waitFor();
+    await alarmSection.getByRole('button', { name: '+10,000건 부하 주입', exact: true }).click();
+    await alarmSection.getByText(/버퍼 10,000 \/ 10,000건/).waitFor();
+    const renderedAlarmRows = await alarmSection.locator('[data-alarm-row="true"]').count();
+    assert.ok(renderedAlarmRows > 0 && renderedAlarmRows < 60, `가상 스크롤 DOM 행 수가 제한되어야 합니다: ${renderedAlarmRows}`);
+    const lockBtn = alarmSection.getByRole('button', { name: '자동 스크롤 잠금', exact: true });
+    await lockBtn.click();
+    await alarmSection.getByRole('button', { name: '자동 스크롤 잠금됨', exact: true }).waitFor();
+    await alarmSection.getByRole('combobox', { name: '알람 심각도 필터' }).selectOption('critical');
+    await alarmSection.getByRole('combobox', { name: '알람 심각도 필터' }).selectOption('all');
+
+    // 4단계 OPS-TIER: 상위 Tier 전환 시 15초 확인 배너 및 즉시 복원 / 변경 유지 검증
+    const tierBar = page.getByRole('region', { name: '성능 Tier 설정' });
+    await tierBar.getByRole('button', { name: 'Ultra', exact: true }).click();
+    const confirmDialog = tierBar.getByRole('alertdialog', { name: '성능 Tier 변경 확인' });
+    await confirmDialog.waitFor();
+    await streamBar.getByText(/협상 60Hz/).waitFor();
+    await confirmDialog.getByRole('button', { name: '즉시 복원', exact: true }).click();
+    await confirmDialog.waitFor({ state: 'detached' });
+    await streamBar.getByText(/협상 30Hz/).waitFor();
+
+    await tierBar.getByRole('button', { name: 'Lite', exact: true }).click();
+    await streamBar.getByText(/협상 10Hz/).waitFor();
+    await tierBar.getByRole('button', { name: 'Standard', exact: true }).click();
+    await confirmDialog.waitFor();
+    await confirmDialog.getByRole('button', { name: /변경 유지/ }).click();
+    await confirmDialog.waitFor({ state: 'detached' });
+    await streamBar.getByText(/협상 30Hz/).waitFor();
+
     station.setMode('values');
     await wire.getByText('3. 데이터 읽기: 성공', { exact: true }).waitFor();
     const resetSnap = await post('poll/mc-B/reset', () => resetBtn('mc-B').click());

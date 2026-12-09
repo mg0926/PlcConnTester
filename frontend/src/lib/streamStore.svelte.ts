@@ -36,6 +36,14 @@ export class TelemetryStreamStore {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private deviceMap = new Map<string, PollSnapshot>();
   private clientId = 'ui-client';
+  private listeners = new Set<(devices: PollSnapshot[], serverTsMs: number) => void>();
+
+  onDevicesUpdated(cb: (devices: PollSnapshot[], serverTsMs: number) => void): () => void {
+    this.listeners.add(cb);
+    return () => {
+      this.listeners.delete(cb);
+    };
+  }
 
   start(clientId: string): () => void {
     this.clientId = clientId;
@@ -206,7 +214,7 @@ export class TelemetryStreamStore {
       }
       this.deviceMap = nextMap;
       this.hasFullSnapshot = true;
-      this.publishSorted();
+      this.publishSorted(frame.serverTsMs);
     } else if (frame.records.length > 0) {
       for (const rec of frame.records) {
         if (rec.recordOp === 'remove') {
@@ -216,12 +224,16 @@ export class TelemetryStreamStore {
           this.deviceMap.set(rec.id, mergeRecord(prev, rec));
         }
       }
-      this.publishSorted();
+      this.publishSorted(frame.serverTsMs);
     }
   }
 
-  private publishSorted(): void {
-    this.devices = Array.from(this.deviceMap.values()).sort((a, b) => a.id.localeCompare(b.id));
+  private publishSorted(serverTsMs = Date.now()): void {
+    const next = Array.from(this.deviceMap.values()).sort((a, b) => a.id.localeCompare(b.id));
+    this.devices = next;
+    for (const cb of this.listeners) {
+      cb(next, serverTsMs);
+    }
   }
 }
 
