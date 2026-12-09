@@ -1,4 +1,4 @@
-import type { PlcTestConfig, VendorEntry } from './api';
+import { withPollDefaults, type PlcTestConfig, type VendorEntry } from './api';
 
 type Path = Pick<PlcTestConfig, 'vendor' | 'series' | 'cpu' | 'module' | 'interface' | 'protocol'>;
 
@@ -18,8 +18,30 @@ export function isSerial(iface: string) {
   return iface === 'Serial' || iface === 'RS-232';
 }
 
-export function hasDriver(path: Pick<Path, 'protocol' | 'interface'>) {
+export function isModbus(path: Pick<Path, 'protocol' | 'interface'>) {
   return path.interface === 'Ethernet' && path.protocol === 'Modbus TCP';
+}
+
+type DriverPath = Pick<Path, 'vendor' | 'series' | 'interface' | 'protocol'>;
+
+export function isMc(path: DriverPath) {
+  return path.vendor === 'Mitsubishi Electric' && path.interface === 'Ethernet' &&
+    (path.protocol === 'MC' || path.protocol === 'SLMP') &&
+    (path.series.startsWith('MELSEC-Q / L / QnA (Ethernet)') || path.series.startsWith('MELSEC iQ-F'));
+}
+
+export function isInternal(path: DriverPath) {
+  return path.vendor.startsWith('Simulator') &&
+    path.interface === 'Internal' && path.protocol === 'Seeded simulator';
+}
+
+export function hasDriver(path: DriverPath) {
+  return isModbus(path) || isMc(path) || isInternal(path);
+}
+
+// Older profiles could store coils for an MC catalog candidate before a driver existed.
+export function canRead(config: DriverPath & Pick<PlcTestConfig, 'read_function'>) {
+  return hasDriver(config) && (!isMc(config) || config.read_function === 'holding_registers');
 }
 
 export function newSimulatorConfig(catalog: VendorEntry[]): PlcTestConfig {
@@ -28,16 +50,16 @@ export function newSimulatorConfig(catalog: VendorEntry[]): PlcTestConfig {
     for (const series of simulator.series_list) {
       for (const cpu of series.cpus) {
         for (const module of cpu.modules) {
-          const candidate = module.candidates.find(hasDriver);
+          const candidate = module.candidates.find(isModbus);
           if (candidate?.default_port) {
-            return {
+            return withPollDefaults<PlcTestConfig>({
               schema_version: 2, name: '로컬 가상 PLC 테스트',
               vendor: simulator.vendor, series: series.series, cpu: cpu.cpu, module: module.module,
               interface: candidate.interface, protocol: candidate.protocol,
               host: '127.0.0.1', port: candidate.default_port,
               serial_port: 'COM1', baudrate: 9600, unit_id: 1, timeout_ms: 2000,
               read_function: 'holding_registers', address: 0, count: 5,
-            };
+            });
           }
         }
       }

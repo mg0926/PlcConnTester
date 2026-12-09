@@ -1,0 +1,203 @@
+import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+
+// The loopback peer echoes a single Modbus FC06 write or returns a two-word 3E fixture.
+// The simulator can keep succeeding while this peer reports a PLC error or stops replying.
+async function fixtureStation() {
+  let mode = 'values';
+  const sockets = new Set();
+  const server = createServer(socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => socket.destroy());
+    let bytes = 0;
+    socket.on('data', chunk => {
+      if (mode === 'echo-write') { socket.write(chunk); return; }
+      bytes += chunk.length;
+      while (bytes >= 21) {
+        bytes -= 21;
+        if (mode === 'values') socket.write(Buffer.from('d00000ffff0300060000003412cdab', 'hex'));
+        if (mode === 'error') socket.write(Buffer.from('d00000ffff03000b0051c000ffff030001040000', 'hex'));
+      }
+    });
+  });
+  await new Promise((ok, fail) => server.once('error', fail).listen(0, '127.0.0.1', ok));
+  return {
+    port: server.address().port,
+    setMode(next) { mode = next; },
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise(ok => server.close(ok));
+    },
+  };
+}
+
+export async function checkPolling({ page, url, catalog, directory, active, dialog, open, submit, field, select, expectedHttpErrors }) {
+  const station = await fixtureStation();
+  try {
+    const panel = page.getByRole('region', { name: '장비 폴링' });
+    const id = panel.getByRole('textbox', { name: '장비 ID' });
+    const start = panel.getByRole('button', { name: '폴링 시작' });
+    const unit = key => panel.getByRole('article', { name: `장비 ${key}`, exact: true });
+    const stop = key => unit(key).getByRole('button', { name: '폴링 중지' });
+    const post = async (endpoint, click, status = 200) => {
+      const [response] = await Promise.all([
+        page.waitForResponse(r => r.url() === `${url}/api/${endpoint}` && r.request().method() === 'POST'),
+        click(),
+      ]);
+      assert.equal(response.status(), status, endpoint);
+      if (status >= 400) expectedHttpErrors.push({ url: response.url(), status });
+      return response.json();
+    };
+
+    await open();
+    await dialog.getByRole('button', { name: '새로 만들기' }).click();
+    await field('spinbutton', 'TCP 포트').fill(`${station.port}`);
+    await submit('적용', 'validate');
+    station.setMode('echo-write');
+    await active.getByRole('spinbutton', { name: '쓸 값' }).fill('4321');
+    const written = await post('plc/test-write', () => active.getByRole('button', { name: /레지스터 쓰기/ }).click());
+    assert.ok(written.read_succeeded);
+    await page.getByText('3. 데이터 쓰기: 성공', { exact: true }).waitFor();
+    station.setMode('values');
+    await open();
+    const simulator = catalog.find(v => v.vendor.startsWith('Simulator'));
+    assert.equal(simulator.series_list[0].series, 'Mock Modbus TCP Server');
+    await select('시리즈').selectOption(simulator.series_list[1].series);
+    assert.equal(await field('spinbutton', 'TCP 포트').count(), 0);
+    await field('spinbutton', '시뮬레이터 시드').fill('0');
+    await field('spinbutton', '폴링 주기 (ms)').fill('10');
+    await field('spinbutton', '개수').fill('2');
+    const seeded = await submit('적용', 'validate');
+    assert.equal(seeded.protocol, 'Seeded simulator');
+    assert.equal(seeded.seed, 0);
+    assert.equal(seeded.poll_interval_ms, 10);
+    assert.equal(await active.getByRole('button', { name: /레지스터 쓰기/ }).count(), 0);
+    const read = () => post('plc/test-read', () => active.getByRole('button', { name: '1회 읽기 실행' }).click());
+    const sample = await read();
+    assert.ok(sample.read_succeeded && sample.values.length === 2);
+    await page.getByText('1. 내부 연결: 성공', { exact: true }).waitFor();
+    await page.getByText(`읽은 값: [${sample.values.join(', ')}]`, { exact: true }).waitFor();
+    assert.deepEqual((await read()).values, sample.values);
+
+    for (const invalid of ['', 'a/b', '장비', 'a'.repeat(65)]) {
+      await id.fill(invalid);
+      assert.ok(await start.isDisabled(), `잘못된 ID: '${invalid}'`);
+    }
+    await id.fill('sim_A-1');
+    const begin = (key, status = 200) => post(`poll/${key}/start`, () => start.click(), status);
+    const end = key => post(`poll/${key}/stop`, () => stop(key).click());
+    await begin('sim_A-1');
+    const sim = unit('sim_A-1');
+    await sim.getByText('3. 데이터 읽기: 성공', { exact: true }).waitFor();
+    assert.ok(!(await sim.textContent()).includes('TCP'));
+    const alreadyRunning = await begin('sim_A-1');
+    assert.ok(alreadyRunning.successes > 0);
+    assert.equal(await sim.count(), 1);
+
+    await open();
+    await select('읽기 영역').selectOption('coils');
+    await select('제조사').selectOption('KEYENCE');
+    await select('시리즈').selectOption('KV Nano + KV-NC1EP');
+    await select('프로토콜').selectOption({ label: 'Ethernet / MC' });
+    await dialog.getByText('시험 드라이버 없음', { exact: true }).waitFor();
+    await select('제조사').selectOption('Mitsubishi Electric');
+    const iqf = catalog.find(v => v.vendor === 'Mitsubishi Electric').series_list.find(s => s.series.startsWith('MELSEC iQ-F'));
+    await select('시리즈').selectOption(iqf.series);
+    await select('프로토콜').selectOption({ label: 'Ethernet / SLMP' });
+    assert.deepEqual(await select('읽기 영역').locator('option').allTextContents(), ['D 워드 (3E 바이너리)']);
+    await select('시리즈').selectOption('MELSEC-Q / L / QnA (Ethernet)');
+    await field('spinbutton', 'TCP 포트').fill(`${station.port}`);
+    await field('spinbutton', '시작 주소').fill('42');
+    await field('spinbutton', '타임아웃 (ms)').fill('100');
+    await field('spinbutton', '폴링 주기 (ms)').fill('100');
+    const mc = await submit('적용', 'validate');
+    assert.equal(mc.read_function, 'holding_registers');
+    assert.equal(mc.address, 42);
+    assert.equal(mc.protocol, 'MC');
+    assert.equal(await active.getByRole('button', { name: /레지스터 쓰기/ }).count(), 0);
+    assert.deepEqual((await read()).values, [4660, 43981]);
+    const conflict = await begin('sim_A-1', 409);
+    await panel.getByRole('alert').filter({ hasText: conflict.error }).waitFor();
+    await id.fill('mc-B');
+    await begin('mc-B');
+    const wire = unit('mc-B');
+    await wire.getByText('1. TCP 연결: 성공', { exact: true }).waitFor();
+    await wire.getByText('2. 프로토콜 응답: 수신', { exact: true }).waitFor();
+    await wire.getByText('3. 데이터 읽기: 성공', { exact: true }).waitFor();
+    await wire.getByText(/마지막 성공 값: \[4660, 43981\]/).waitFor();
+    await wire.getByText(/TCP 소켓: 활성/).waitFor();
+
+    station.setMode('error');
+    await wire.getByText('3. 데이터 읽기: 실패', { exact: true }).waitFor();
+    await wire.getByText('2. 프로토콜 응답: 수신', { exact: true }).waitFor();
+    assert.match(await wire.locator('.detail').innerText(), /소요 시간:\s*\d+ ms/);
+    assert.match(await wire.locator('.detail').innerText(), /오류 코드:\s*0xC051/);
+    await wire.getByText(/마지막 성공 값: \[4660, 43981\]/).waitFor();
+    const lastSuccess = await wire.locator('.values time').getAttribute('datetime');
+    station.setMode('silent');
+    await wire.getByText(/TCP 소켓: 비활성 · 재연결 대기/).waitFor();
+    await wire.getByText('1. TCP 연결: 성공', { exact: true }).waitFor();
+    await wire.getByText('2. 프로토콜 응답: 미수신', { exact: true }).waitFor();
+    assert.equal(await wire.locator('.values time').getAttribute('datetime'), lastSuccess);
+    await wire.locator('summary').click();
+    await wire.locator('li').filter({ hasText: /재접속/ }).first().waitFor();
+    const list = await (await fetch(`${url}/api/poll`)).json();
+    assert.ok(list.find(item => item.id === 'sim_A-1').successes > alreadyRunning.successes);
+
+    const offline = async route => {
+      expectedHttpErrors.push({ url: route.request().url(), status: 503 });
+      await route.fulfill({ status: 503, json: { error: '상태 서비스 일시 중단' } });
+    };
+    await page.route('**/api/poll', offline);
+    await panel.getByRole('status').filter({ hasText: '폴링 상태 갱신 불가' }).waitFor();
+    await sim.getByText(/백엔드 확인 불가/).waitFor();
+    await wire.getByText(/마지막 성공 값: \[4660, 43981\]/).waitFor();
+    await page.unroute('**/api/poll', offline);
+    await sim.getByText(/내부 세션 \(네트워크 미사용\): 활성/).waitFor();
+
+    station.setMode('values');
+    await wire.getByText('3. 데이터 읽기: 성공', { exact: true }).waitFor();
+    const stopped = await end('mc-B');
+    assert.equal(stopped.running, false);
+    await wire.getByText(/TCP 소켓: 중지됨/).waitFor();
+    await wire.getByText('이전 값 · 현재 유효성 미확인').waitFor();
+    assert.ok(await stop('mc-B').isDisabled());
+    await end('sim_A-1');
+    await id.fill('sim_A-1');
+    await begin('sim_A-1'); // Now re-use the stopped ID with the active MC configuration.
+    await sim.getByText('1. TCP 연결: 성공', { exact: true }).waitFor();
+    await end('sim_A-1');
+
+    // Stage-one profiles allowed coils for MC catalog entries without a driver. Preserve
+    // the saved selection, explain why it can't run, and let the operator repair the draft.
+    const old = { ...mc, read_function: 'coils' };
+    delete old.seed;
+    delete old.poll_interval_ms;
+    const oldFile = join(directory, 'mc-stage-one.json');
+    await writeFile(oldFile, JSON.stringify(old));
+    await open();
+    await field('textbox', '백엔드 파일 경로 (JSON / TOML)').fill(oldFile);
+    const imported = (await submit('파일 열기', 'load')).config;
+    assert.equal(imported.poll_interval_ms, 100);
+    assert.equal(imported.seed, 1);
+    assert.equal(imported.read_function, 'coils');
+    await submit('적용', 'validate');
+    await active.getByText(/MC 읽기를 사용하려면/).waitFor();
+    assert.ok(await start.isDisabled());
+    await open();
+    await select('읽기 영역').selectOption('holding_registers');
+    await submit('적용', 'validate');
+    assert.ok(await start.isEnabled());
+
+    // Both rows survive a page reload; opening a new UI must never start devices.
+    await page.reload();
+    await sim.getByText(/TCP 소켓: 중지됨/).waitFor();
+    await wire.getByText(/TCP 소켓: 중지됨/).waitFor();
+
+  } finally {
+    await station.close();
+  }
+}

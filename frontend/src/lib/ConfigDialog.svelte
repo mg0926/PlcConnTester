@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
-  import { loadConfig, saveConfig, validateConfig, type ConfigDraft, type PlcTestConfig, type VendorEntry } from './api';
-  import { isSerial, newSimulatorConfig, selection } from './catalog';
+  import { loadConfig, saveConfig, validateConfig, withPollDefaults, type ConfigDraft, type PlcTestConfig, type VendorEntry } from './api';
+  import { hasDriver, isInternal, isMc, isSerial, newSimulatorConfig, selection } from './catalog';
   import { hostBridge } from './hostBridge';
   import CandidateStatus from './CandidateStatus.svelte';
 
@@ -14,7 +14,7 @@
   } = $props();
 
   // All fields are scalars; each mounted editor owns its copy for its entire lifetime.
-  let draft = $state<ConfigDraft>(untrack(() => ({ ...initial })));
+  let draft = $state<ConfigDraft>(untrack(() => withPollDefaults(initial)));
   let path = $state(untrack(() => initialPath));
   let dialog: HTMLDialogElement;
   let busy = $state(false);
@@ -29,13 +29,15 @@
     const leaf = selection(catalog, { vendor, series, cpu, module });
     const candidate = leaf.module?.candidates[index];
     const serial = isSerial(candidate?.interface ?? '');
-    draft = {
+    const next = {
       ...draft, vendor, series: leaf.series?.series ?? '', cpu: leaf.cpu?.cpu ?? '', module: leaf.module?.module ?? '',
       protocol: candidate?.protocol ?? '', interface: candidate?.interface ?? '',
       port: candidate?.default_port ?? undefined,
       serial_port: serial ? draft.serial_port || 'COM1' : draft.serial_port,
       baudrate: serial ? draft.baudrate || 9600 : draft.baudrate ?? 0,
     };
+    if (isMc(next)) next.read_function = 'holding_registers';
+    draft = next;
   }
 
   function clearFeedback() { message = ''; error = ''; }
@@ -51,7 +53,7 @@
         message = '시뮬레이터 기본값으로 새 초안을 만들었습니다.';
       } else if (action === 'open') {
         const result = await loadConfig(path);
-        draft = result.config;
+        draft = withPollDefaults(result.config);
         message = result.recovered_from_backup
           ? `백업(.bak)에서 자동 복구됨: ${result.recovery_reason ?? ''}`
           : `설정 불러오기 완료: ${path}`;
@@ -59,7 +61,7 @@
         const result = await saveConfig(path, draft);
         message = `설정 저장 완료: ${result.saved_path}`;
       } else {
-        const normalized = await validateConfig(draft);
+        const normalized = withPollDefaults(await validateConfig(draft));
         if (action === 'apply') {
           onapply(normalized, path);
           dialog.close();
@@ -122,7 +124,7 @@
         </select>
       </label>
     </div>
-    {#if selected.candidate}<CandidateStatus candidate={selected.candidate} />{/if}
+    {#if selected.candidate}<CandidateStatus candidate={selected.candidate} supported={hasDriver(draft)} />{/if}
   </fieldset>
   <fieldset disabled={busy} oninput={clearFeedback}>
     <legend>통신 파라미터</legend>
@@ -135,16 +137,25 @@
         <label>시리얼 포트 <input type="text" bind:value={draft.serial_port} /></label>
         <label>Baudrate <input type="number" min="1" bind:value={draft.baudrate} /></label>
       {/if}
-      <label>Unit ID <input type="number" bind:value={draft.unit_id} min="0" max="255" /></label>
+      {#if !isMc(draft) && !isInternal(draft)}
+        <label>Unit ID <input type="number" bind:value={draft.unit_id} min="0" max="255" /></label>
+      {/if}
       <label>타임아웃 (ms) <input type="number" bind:value={draft.timeout_ms} min="1" max="60000" /></label>
       <label>읽기 영역
         <select bind:value={draft.read_function}>
-          <option value="holding_registers">Holding Registers (FC 03)</option>
-          <option value="coils">Coils (FC 01)</option>
+          {#if isMc(draft)}
+            {#if draft.read_function === 'coils'}<option value="coils" disabled>이전 Coils 설정 (MC 읽기 미지원)</option>{/if}
+            <option value="holding_registers">D 워드 (3E 바이너리)</option>
+          {:else}
+            <option value="holding_registers">{isInternal(draft) ? '워드' : 'Holding Registers (FC 03)'}</option>
+            <option value="coils">{isInternal(draft) ? '비트' : 'Coils (FC 01)'}</option>
+          {/if}
         </select>
       </label>
       <label>시작 주소 <input type="number" bind:value={draft.address} min="0" max="65535" /></label>
       <label>개수 <input type="number" bind:value={draft.count} min="1" max="125" /></label>
+      <label>폴링 주기 (ms) <input type="number" bind:value={draft.poll_interval_ms} min="10" max="60000" placeholder="100" /></label>
+      <label>시뮬레이터 시드 <input type="number" bind:value={draft.seed} min="0" max="4294967295" placeholder="1" /></label>
     </div>
   </fieldset>
   {#if error}<p role="alert">{error}</p>{/if}

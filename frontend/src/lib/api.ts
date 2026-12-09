@@ -48,6 +48,8 @@ export interface PlcTestConfig {
   read_function: ReadFunction;
   address: number;
   count: number;
+  poll_interval_ms?: number;
+  seed?: number;
 }
 
 type NumericInput = 'port' | 'unit_id' | 'baudrate' | 'timeout_ms' | 'address' | 'count';
@@ -71,6 +73,30 @@ export interface PlcReadResult {
   raw_rx_hex: string;
 }
 
+export interface PollSnapshot {
+  id: string;
+  name: string;
+  protocol: string;
+  running: boolean;
+  phase: 'starting' | 'polling' | 'backoff' | 'stopped';
+  poll_interval_ms: number;
+  request_id: number;
+  in_flight?: boolean;
+  successes: number;
+  failures: number;
+  backoff_ms: number;
+  last: PlcReadResult | null;
+  last_values: number[];
+  last_success_ms: number | null;
+  logs: { at_ms: number; request_id: number; message: string }[];
+  logs_dropped: number;
+}
+
+// Old v2 profiles do not contain the new fields. Zero is a valid seed.
+export function withPollDefaults<T extends Pick<PlcTestConfig, 'poll_interval_ms' | 'seed'>>(config: T) {
+  return { ...config, poll_interval_ms: config.poll_interval_ms ?? 100, seed: config.seed ?? 1 };
+}
+
 const base = () => hostBridge.getApiBaseUrl();
 
 async function parseOrThrow<T>(res: Response): Promise<T> {
@@ -89,7 +115,7 @@ async function parseOrThrow<T>(res: Response): Promise<T> {
 }
 
 export async function fetchCatalog(): Promise<VendorEntry[]> {
-  const res = await fetch(`${base()}/api/catalog`);
+  const res = await fetch(`${base()}/api/catalog`, { signal: AbortSignal.timeout(6000) });
   return parseOrThrow<VendorEntry[]>(res);
 }
 
@@ -105,7 +131,7 @@ export async function loadConfig(path: string): Promise<LoadConfigResult> {
 // A cleared numeric input must not silently become a serde default. For
 // non-Ethernet leaves the canonical model uses 0 for an unused TCP port.
 function configPayload(draft: ConfigDraft) {
-  return { ...draft, port: draft.interface !== 'Ethernet' ? draft.port ?? 0 : draft.port };
+  return { ...withPollDefaults(draft), port: draft.interface !== 'Ethernet' ? draft.port ?? 0 : draft.port };
 }
 const preserveBlank = (_key: string, value: unknown) => value === undefined ? null : value;
 
@@ -134,6 +160,28 @@ export async function testRead(config: PlcTestConfig): Promise<PlcReadResult> {
     body: JSON.stringify(config),
   });
   return parseOrThrow<PlcReadResult>(res);
+}
+
+export async function fetchPolls(signal: AbortSignal): Promise<PollSnapshot[]> {
+  const res = await fetch(`${base()}/api/poll`, { signal, cache: 'no-store' });
+  const list = await parseOrThrow<PollSnapshot[]>(res);
+  if (!Array.isArray(list)) throw new Error('백엔드에서 장비 목록을 받지 못했습니다.');
+  return list;
+}
+
+export async function startPoll(id: string, config: PlcTestConfig): Promise<PollSnapshot> {
+  const res = await fetch(`${base()}/api/poll/${encodeURIComponent(id)}/start`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(withPollDefaults(config)), signal: AbortSignal.timeout(6000),
+  });
+  return parseOrThrow<PollSnapshot>(res);
+}
+
+export async function stopPoll(id: string): Promise<PollSnapshot> {
+  const res = await fetch(`${base()}/api/poll/${encodeURIComponent(id)}/stop`, {
+    method: 'POST', signal: AbortSignal.timeout(6000),
+  });
+  return parseOrThrow<PollSnapshot>(res);
 }
 
 export async function testWrite(params: {

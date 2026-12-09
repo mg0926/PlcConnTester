@@ -10,7 +10,9 @@
   } from './lib/api';
   import ConfigDialog from './lib/ConfigDialog.svelte';
   import CandidateStatus from './lib/CandidateStatus.svelte';
-  import { hasDriver, isSerial, newSimulatorConfig, selection } from './lib/catalog';
+  import AttemptStages from './lib/AttemptStages.svelte';
+  import PollPanel from './lib/PollPanel.svelte';
+  import { canRead, hasDriver, isInternal, isMc, isModbus, isSerial, newSimulatorConfig, selection } from './lib/catalog';
   import { hostBridge } from './lib/hostBridge';
 
   interface LogEntry {
@@ -25,6 +27,8 @@
   let errorMessage = $state<string | null>(null);
   let busy = $state(false);
   let writeValue = $state(777);
+  let validWrite = $derived(Number.isInteger(writeValue) && writeValue >= 0 && writeValue <= 65535);
+  let lastWrite = $state(false);
   let lastResult = $state<PlcReadResult | null>(null);
   let logs = $state<LogEntry[]>([]);
 
@@ -41,12 +45,13 @@
   }
 
   async function handleTestRead() {
-    if (!config || !hasDriver(config) || busy) return;
+    if (!config || !canRead(config) || busy) return;
     busy = true;
     errorMessage = null;
     try {
       const result = await testRead(config);
       lastResult = result;
+      lastWrite = false;
       logs = [
         {
           timestamp: new Date().toLocaleTimeString('ko-KR'),
@@ -66,7 +71,7 @@
   }
 
   async function handleTestWrite() {
-    if (!config || !hasDriver(config) || busy) return;
+    if (!config || !isModbus(config) || !validWrite || busy) return;
     busy = true;
     errorMessage = null;
     try {
@@ -79,6 +84,7 @@
         value: writeValue,
       });
       lastResult = result;
+      lastWrite = true;
       logs = [
         {
           timestamp: new Date().toLocaleTimeString('ko-KR'),
@@ -97,22 +103,27 @@
     }
   }
 
-  onMount(async () => {
+  async function loadCatalog() {
+    busy = true;
+    errorMessage = null;
     try {
       catalog = await fetchCatalog();
       config = newSimulatorConfig(catalog);
       statusMessage = `PLC 카탈로그 ${catalog.length}개 항목 로드 완료 (호스트: ${hostBridge.hostType})`;
     } catch (e) {
       errorMessage = `백엔드 연결 실패: ${e instanceof Error ? e.message : String(e)}`;
+    } finally {
+      busy = false;
     }
-  });
+  }
+  onMount(() => { void loadCatalog(); });
 </script>
 
 <main class="container">
   <header class="header">
     <div>
       <h1>PlcConnTester</h1>
-      <p class="subtitle">PLC 연결 테스트 및 3단계 분리 판정 워크벤치 (MVP 1단계)</p>
+      <p class="subtitle">PLC 연결 테스트 · 장비별 폴링 및 3단계 통신 판정</p>
     </div>
     <div class="status-pill">{statusMessage}</div>
   </header>
@@ -134,17 +145,27 @@
         {#if config.interface === 'Ethernet'} · {config.host}:{config.port}
         {:else if isSerial(config.interface)} · {config.serial_port} / {config.baudrate} baud{/if}
       </div>
-      {#if candidate}<CandidateStatus {candidate} />{/if}
-      {#if hasDriver(config)}
-        <div class="muted">Unit ID {config.unit_id} · {config.read_function} · 시작 주소 {config.address} · 개수 {config.count} · {config.timeout_ms} ms</div>
+      {#if candidate}<CandidateStatus {candidate} supported={hasDriver(config)} />{/if}
+      {#if canRead(config)}
+        <div class="muted">
+          {#if isMc(config)}3E 바이너리 · D 워드
+          {:else if isInternal(config)}내부 시뮬레이터 · 시드 {config.seed ?? 1} · {config.read_function === 'coils' ? '비트' : '워드'}
+          {:else}Unit ID {config.unit_id} · {config.read_function}{/if}
+          · 시작 주소 {config.address} · 개수 {config.count} · 타임아웃 {config.timeout_ms} ms · 폴링 {config.poll_interval_ms ?? 100} ms
+        </div>
         <div class="row actions">
           <button class="primary" onclick={handleTestRead} disabled={busy}>1회 읽기 실행</button>
-          <input type="number" aria-label="쓸 값" bind:value={writeValue} min="0" max="65535" class="small-input" />
-          <button onclick={handleTestWrite} disabled={busy}>단일 레지스터 쓰기 (FC 06)</button>
+          {#if isModbus(config)}
+            <input type="number" aria-label="쓸 값" bind:value={writeValue} min="0" max="65535" class="small-input" />
+            <button onclick={handleTestWrite} disabled={busy || !validWrite}>단일 레지스터 쓰기 (FC 06)</button>
+          {/if}
         </div>
+      {:else if isMc(config)}
+        <p>MC 읽기를 사용하려면 설정 창에서 읽기 영역을 ‘D 워드 (3E 바이너리)’로 바꾸세요.</p>
       {/if}
     {:else}
       <p class="muted">활성 설정이 없습니다.</p>
+      {#if !busy}<button onclick={loadCatalog}>카탈로그 다시 불러오기</button>{/if}
     {/if}
   </section>
 
@@ -153,25 +174,14 @@
       onapply={applyConfig} ondismiss={() => editing = false} />
   {/if}
 
+  <PollPanel {config} />
+
   {#if lastResult}
     <section class="card">
       <h2>3단계 분리 판정 결과 ({lastResult.elapsed_ms} ms)</h2>
-      <div class="badges">
-        <span class="badge" class:ok={lastResult.connected} class:fail={!lastResult.connected}>
-          1. TCP 연결: {lastResult.connected ? '성공' : '실패'}
-        </span>
-        <span class="badge" class:ok={lastResult.protocol_responded} class:fail={!lastResult.protocol_responded}>
-          2. 프로토콜 응답: {lastResult.protocol_responded ? '수신' : '미수신'}
-        </span>
-        <span class="badge" class:ok={lastResult.read_succeeded} class:fail={!lastResult.read_succeeded}>
-          3. 데이터 처리: {lastResult.read_succeeded ? '성공' : '실패'}
-        </span>
-      </div>
+      <AttemptStages result={lastResult} internal={config ? isInternal(config) : false} write={lastWrite} />
       {#if lastResult.values.length > 0}
-        <p><strong>읽은 값:</strong> [{lastResult.values.join(', ')}]</p>
-      {/if}
-      {#if lastResult.error}
-        <p class="err-text"><strong>오류 상세:</strong> {lastResult.error}</p>
+        <p><strong>{lastWrite ? '쓴 값' : '읽은 값'}:</strong> [{lastResult.values.join(', ')}]</p>
       {/if}
       <p class="hex"><strong>TX:</strong> {lastResult.raw_tx_hex || '-'}</p>
       <p class="hex"><strong>RX:</strong> {lastResult.raw_rx_hex || '-'}</p>
@@ -307,35 +317,11 @@
     opacity: 0.5;
     cursor: not-allowed;
   }
-  .badges {
-    display: flex;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .badge {
-    padding: 6px 12px;
-    border-radius: 999px;
-    font-size: 0.85rem;
-    font-weight: 700;
-  }
-  .badge.ok {
-    background: #064e3b;
-    color: #6ee7b7;
-    border: 1px solid #10b981;
-  }
-  .badge.fail {
-    background: #450a0a;
-    color: #fca5a5;
-    border: 1px solid #ef4444;
-  }
   .hex {
     font-family: Consolas, monospace;
     font-size: 0.82rem;
     color: #94a3b8;
     margin: 2px 0;
-  }
-  .err-text {
-    color: #fca5a5;
   }
   .muted {
     color: #94a3b8;

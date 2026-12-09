@@ -205,10 +205,8 @@ fn series_selectors_do_not_offer_sibling_or_unconfirmed_protocols() -> Result<()
 fn legacy_json_and_simulator_default_are_preserved() -> Result<(), serde_json::Error> {
     let catalog = serde_json::to_value(build_plc_catalog())?;
     assert_eq!(
-        catalog[0],
+        catalog[0]["series_list"][0],
         serde_json::json!({
-            "vendor": "Simulator (내장/가상 PLC)",
-            "series_list": [{
                 "series": "Mock Modbus TCP Server",
                 "modules_or_cpus": ["scripts/mock_plc_server.py (127.0.0.1:5020)"],
                 "candidates": [{
@@ -225,8 +223,12 @@ fn legacy_json_and_simulator_default_are_preserved() -> Result<(), serde_json::E
                         }]
                     }]
                 }]
-            }]
         })
+    );
+    assert_eq!(catalog[0]["vendor"], "Simulator (내장/가상 PLC)");
+    assert_eq!(
+        catalog[0]["series_list"][1]["candidates"][0]["protocol"],
+        "Seeded simulator"
     );
     Ok(())
 }

@@ -14,6 +14,7 @@ fn migration_is_idempotent_and_rejects_unknown_selections_and_versions(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut cfg = v1_config()?.normalized()?;
     assert_eq!(cfg.schema_version, 2);
+    assert_eq!((cfg.poll_interval_ms, cfg.seed), (100, 1));
     assert_eq!(cfg.normalized()?, cfg);
     assert!(serde_json::to_value(&cfg)?.get("cpu_or_module").is_none());
     cfg.schema_version = 3;
@@ -21,6 +22,23 @@ fn migration_is_idempotent_and_rejects_unknown_selections_and_versions(
     cfg.schema_version = 2;
     cfg.module = "Cnet".into();
     assert!(cfg.normalized().is_err());
+    Ok(())
+}
+
+#[test]
+fn polling_options_round_trip_and_reject_invalid_periods() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut cfg = v1_config()?.normalized()?;
+    for (period, seed) in [(10, 0), (60000, u32::MAX)] {
+        cfg.poll_interval_ms = period;
+        cfg.seed = seed;
+        let reopened: PlcTestConfig = toml::from_str(&toml::to_string(&cfg)?)?;
+        assert_eq!(reopened.normalized()?, cfg);
+    }
+    for period in [0, 9, 60001] {
+        cfg.poll_interval_ms = period;
+        assert!(cfg.normalized().is_err());
+    }
     Ok(())
 }
 

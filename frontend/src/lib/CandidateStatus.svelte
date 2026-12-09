@@ -1,14 +1,13 @@
 <script lang="ts">
   import type { ProtocolCandidate } from './api';
-  import { hasDriver } from './catalog';
-  let { candidate }: { candidate: ProtocolCandidate } = $props();
+  let { candidate, supported }: { candidate: ProtocolCandidate; supported: boolean } = $props();
 </script>
 
 <div class="evidence">
   <span class="tag" class:confirmed={candidate.status === '문서 확인'}
     class:conditional={candidate.status === '조건부'}
     class:tool={candidate.status === '도구 연결'}>{candidate.status}</span>
-  {#if !hasDriver(candidate)}<span class="tag">시험 드라이버 없음</span>{/if}
+  {#if !supported}<span class="tag">시험 드라이버 없음</span>{/if}
   <span>{candidate.note}</span>
 </div>
 

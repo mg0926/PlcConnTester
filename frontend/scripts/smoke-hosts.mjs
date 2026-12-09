@@ -9,13 +9,15 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
+import { checkPolling } from './smoke-polling.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
-const exe = process.argv[2] ? resolve(process.argv[2]) :
+const browserOnly = process.argv.includes('--browser-only');
+const exe = process.argv[2] && !browserOnly ? resolve(process.argv[2]) :
   fileURLToPath(new URL('../../src-tauri/target/release/plc-conn-tester-desktop.exe', import.meta.url));
 const backend = join(process.env.CARGO_TARGET_DIR || join(root, 'backend/target'),
   process.env.CARGO_BUILD_TARGET || '', 'debug/plc-conn-tester-backend.exe');
-await access(exe);
+if (!browserOnly) await access(exe);
 await access(backend);
 
 async function checkBrowser(page, url, catalog, directory) {
@@ -68,6 +70,8 @@ async function checkBrowser(page, url, catalog, directory) {
   await button('새로 만들기').click();
   const initial = await submit('검증', 'validate');
   assert.equal(initial.schema_version, 2);
+  assert.equal(initial.poll_interval_ms, 100);
+  assert.equal(initial.seed, 1);
   assert.ok(!('cpu_or_module' in initial));
   assert.ok(initial.vendor.startsWith('Simulator'));
   const simulator = catalog.find(v => v.vendor === initial.vendor).series_list.find(s => s.series === initial.series)
@@ -79,9 +83,13 @@ async function checkBrowser(page, url, catalog, directory) {
     const file = join(directory, `roundtrip.${ext}`);
     await name.fill(`${ext} 왕복 프로필`);
     await field('spinbutton', '개수').fill(String(count));
+    await field('spinbutton', '폴링 주기 (ms)').fill(ext === 'json' ? '10' : '60000');
+    await field('spinbutton', '시뮬레이터 시드').fill(ext === 'json' ? '0' : '4294967295');
     await path.fill(file);
     const wanted = await submit('검증', 'validate');
     assert.equal(wanted.count, count);
+    assert.equal(wanted.poll_interval_ms, ext === 'json' ? 10 : 60000);
+    assert.equal(wanted.seed, ext === 'json' ? 0 : 4294967295);
     await submit('저장', 'save');
     const bytes = await readFile(file, 'utf8');
     if (ext === 'json') assert.deepEqual(JSON.parse(bytes), wanted);
@@ -89,6 +97,8 @@ async function checkBrowser(page, url, catalog, directory) {
     await name.fill('저장되지 않은 변경');
     assert.deepEqual((await submit('파일 열기', 'load')).config, wanted);
     assert.equal(await name.inputValue(), wanted.name);
+    assert.equal(await field('spinbutton', '시뮬레이터 시드').inputValue(), String(wanted.seed));
+    assert.equal(await field('spinbutton', '폴링 주기 (ms)').inputValue(), String(wanted.poll_interval_ms));
     assert.equal(await active.textContent(), original, '저장·검증·열기가 활성 설정을 바꾸면 안 됩니다.');
   }
 
@@ -98,6 +108,8 @@ async function checkBrowser(page, url, catalog, directory) {
   await path.fill(legacy);
   const migrated = (await submit('파일 열기', 'load')).config;
   assert.equal(migrated.schema_version, 2);
+  assert.equal(migrated.poll_interval_ms, 100);
+  assert.equal(migrated.seed, 1);
   assert.equal(migrated.cpu, initial.cpu);
   assert.equal(migrated.module, initial.module);
   assert.equal(await name.inputValue(), '이전 시뮬레이터 프로필');
@@ -117,6 +129,12 @@ async function checkBrowser(page, url, catalog, directory) {
   await open();
   assert.equal(await name.inputValue(), migrated.name);
   assert.equal(await port.inputValue(), String(migrated.port));
+  await field('spinbutton', '폴링 주기 (ms)').fill('9');
+  await submit('적용', 'validate', false);
+  await field('spinbutton', '폴링 주기 (ms)').fill('100');
+  await field('spinbutton', '시뮬레이터 시드').fill('4294967296');
+  await submit('적용', 'validate', false);
+  await field('spinbutton', '시뮬레이터 시드').fill('1');
 
   const vendors = select('제조사'), series = select('시리즈'), cpu = select('CPU');
   const module = select('모듈 / 포트'), protocols = select('프로토콜');
@@ -157,8 +175,9 @@ async function checkBrowser(page, url, catalog, directory) {
   assert.ok((await active.textContent()).includes('COM7 / 19200'));
   assert.equal(await active.getByRole('button', { name: '1회 읽기 실행' }).count(), 0);
   assert.equal(await active.getByRole('button', { name: /레지스터 쓰기/ }).count(), 0);
-  // Chromium may log the deliberately rejected POST as a network console error. Match that single
-  // resource/status only; runtime errors, warnings, and other failed resources still fail the test.
+  await checkPolling({ page, url, catalog, directory, active, dialog, open, submit, field, select, expectedHttpErrors });
+  // Chromium may log deliberately failed HTTP responses. Match each tested URL/status only;
+  // runtime errors, warnings, and other failed resources still fail the test.
   for (const { url: failed, status } of expectedHttpErrors) {
     const i = problems.findIndex(p => p.url === failed && p.text?.includes(`Failed to load resource: the server responded with a status of ${status}`));
     if (i !== -1) problems.splice(i, 1);
@@ -173,32 +192,37 @@ const api = `http://${bind}`;
 await new Promise(ok => listener.close(ok));
 const profile = await mkdtemp(join(tmpdir(), 'plc-webview2-'));
 let edge, desktop, core;
-// Observe only the catalog GET from our release window; relay it to the real Rust API.
+// Relay the release window's two read-only startup requests to the real Rust API.
 // This also verifies that the installed WebView did not use the browser's relative URL.
-let desktopCatalog;
+let desktopCatalog, desktopPoll;
 const relay = httpServer(async (req, res) => {
-  if (req.method !== 'GET' || req.url !== '/api/catalog' ||
+  if (req.method !== 'GET' || !['/api/catalog', '/api/poll'].includes(req.url) ||
       req.headers.origin !== 'http://tauri.localhost') {
     res.writeHead(404).end();
     return;
   }
   try {
-    const upstream = await fetch(`${api}/api/catalog`, { headers: { Origin: req.headers.origin } });
+    const upstream = await fetch(`${api}${req.url}`, { headers: { Origin: req.headers.origin } });
     const body = await upstream.text();
     const origin = upstream.headers.get('access-control-allow-origin');
     res.writeHead(upstream.status, {
       'Content-Type': 'application/json',
       'Access-Control-Allow-Origin': origin ?? '',
     }).end(body, () => {
-      if (upstream.ok && (origin === '*' || origin === req.headers.origin)) desktopCatalog = JSON.parse(body);
+      if (upstream.ok && (origin === '*' || origin === req.headers.origin)) {
+        if (req.url === '/api/catalog') desktopCatalog = JSON.parse(body);
+        else desktopPoll = JSON.parse(body);
+      }
     });
   } catch {
     res.writeHead(502).end();
   }
 });
 try {
-  await new Promise((ok, fail) => relay.once('error', fail).listen(3001, '127.0.0.1', ok));
-  core = spawn(backend, [], { cwd: root, env: { ...process.env, PLC_TESTER_BIND: bind }, stdio: 'inherit' });
+  if (!browserOnly) await new Promise((ok, fail) => relay.once('error', fail).listen(3001, '127.0.0.1', ok));
+  const testBackend = join(profile, 'plc-conn-tester-backend.exe');
+  await copyFile(backend, testBackend); // Do not hold Cargo's executable locked during the Windows test.
+  core = spawn(testBackend, [], { cwd: root, env: { ...process.env, PLC_TESTER_BIND: bind }, stdio: 'inherit' });
   let catalog;
   for (let i = 0; i < 100 && !catalog && core.exitCode === null; i++) {
     catalog = await fetch(`${api}/api/catalog`).then(r => r.json()).catch(() => undefined);
@@ -207,18 +231,23 @@ try {
   assert.ok(catalog, 'Rust 백엔드 기동 실패');
   edge = await chromium.launch({ channel: 'msedge' });
   await checkBrowser(await edge.newPage(), api, catalog, await mkdtemp(join(profile, 'settings-')));
-  desktop = spawn(exe, [], { env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: profile }, stdio: 'inherit' });
-  const deadline = Date.now() + 30000;
-  while (!desktopCatalog && Date.now() < deadline && desktop.exitCode === null) {
-    await delay(200);
+  if (!browserOnly) {
+    desktop = spawn(exe, [], { env: { ...process.env, WEBVIEW2_USER_DATA_FOLDER: profile }, stdio: 'inherit' });
+    const deadline = Date.now() + 30000;
+    while ((!desktopCatalog || !desktopPoll) && Date.now() < deadline && desktop.exitCode === null) {
+      await delay(200);
+    }
+    assert.ok(desktopCatalog, '릴리스 WebView2의 내장 SPA에서 REST 카탈로그 요청이 오지 않았습니다.');
+    assert.deepEqual(desktopCatalog, catalog);
+    assert.ok(desktopPoll?.some(device => device.id === 'mc-B' && device.phase === 'stopped'),
+      '릴리스 WebView2가 브라우저에서 제어한 장비의 중앙 상태를 수신해야 합니다.');
+    assert.deepEqual(desktopPoll, await (await fetch(`${api}/api/poll`)).json());
   }
-  assert.ok(desktopCatalog, '릴리스 WebView2의 내장 SPA에서 REST 카탈로그 요청이 오지 않았습니다.');
-  assert.deepEqual(desktopCatalog, catalog);
-  console.log(`Edge 렌더링·콘솔 정상 / 릴리스 Tauri 출처에서 동일한 Rust 카탈로그 ${catalog.length}개 항목 수신`);
+  console.log(`Edge 설정·폴링 통합 및 콘솔 정상${browserOnly ? '' : ` / 릴리스 Tauri 출처에서 Rust 카탈로그 ${catalog.length}개 항목 수신`}`);
 } finally {
   desktop?.kill();
   core?.kill();
-  relay.close();
+  if (relay.listening) relay.close();
   await edge?.close();
   await rm(profile, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
 }

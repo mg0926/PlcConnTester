@@ -246,7 +246,8 @@ pub fn build_plc_catalog() -> Vec<VendorEntry> {
             interface: ETH, protocol: "Modbus TCP", default_port: Some(5020), status: CONFIRMED,
             note: "로컬 가상 Modbus TCP 시뮬레이터 (Coils / Holding Registers)",
         }],
-    }]);
+    }, series("내장 결정적 시뮬레이터", &["가상 PLC"]).via("인프로세스")
+        .with(CONFIRMED, "외부 서버 불필요 · 동일 시드/설정에서 같은 순서로 재생", &[("Internal", &["Seeded simulator"])])]);
 
     const LS_MODULE: &str = "모듈별 전용 프레임·Modbus 확인. Modbus 지원은 확인 전 후보로 등록하지 않음.";
     const PANASONIC: &[(&str, &[&str])] = &[(ETH, &["MEWTOCOL-COM", "MEWTOCOL-DAT", "Modbus TCP", "MC"]), (SERIAL, &["MEWTOCOL", "Modbus RTU"])];

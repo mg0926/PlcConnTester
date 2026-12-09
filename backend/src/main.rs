@@ -1,20 +1,20 @@
 mod catalog;
 mod config;
+mod engine;
 mod plc;
+mod service;
 mod store;
 
 use axum::{
-    extract::rejection::JsonRejection,
+    extract::{rejection::JsonRejection, Path, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
 use catalog::{build_plc_catalog, find_candidate, ProtocolCandidate, VendorEntry};
 use config::{validate_tcp, validate_timeout, ConfigError, LoadConfigResult, PlcTestConfig};
-use plc::{
-    modbus::{modbus_tcp_read, modbus_tcp_write_register},
-    PlcReadResult,
-};
+use engine::{ControlError, Engine, Snapshot};
+use plc::{modbus::modbus_tcp_write_register, Driver, PlcReadResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use store::{load_config_with_recovery, save_config_atomic};
@@ -162,27 +162,8 @@ async fn handle_save_config(
 
 async fn handle_test_read(body: Payload<PlcTestConfig>) -> Result<Json<PlcReadResult>, ApiError> {
     let cfg = input(body)?.normalized().map_err(config_error)?;
-    if cfg.interface != "Ethernet" || cfg.protocol != "Modbus TCP" {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorBody {
-                error: "현재 읽기 드라이버는 Ethernet / Modbus TCP만 지원합니다.".into(),
-            }),
-        ));
-    }
-
-    let result = modbus_tcp_read(
-        &cfg.host,
-        cfg.port,
-        cfg.unit_id,
-        cfg.timeout_ms,
-        &cfg.read_function,
-        cfg.address,
-        cfg.count,
-    )
-    .await;
-
-    Ok(Json(result))
+    let mut driver = Driver::new(&cfg).map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(driver.read(&cfg).await))
 }
 
 async fn handle_test_write(
@@ -203,7 +184,37 @@ async fn handle_test_write(
     Ok(Json(result))
 }
 
-fn build_router() -> Router {
+fn control_error(e: ControlError) -> ApiError {
+    let status = match e {
+        ControlError::InvalidId | ControlError::Unsupported(_) => StatusCode::BAD_REQUEST,
+        ControlError::Unknown => StatusCode::NOT_FOUND,
+        ControlError::Conflict => StatusCode::CONFLICT,
+        ControlError::Closing => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    error(status, e)
+}
+
+async fn start_poll(
+    State(engine): State<Engine>,
+    Path(id): Path<String>,
+    body: Payload<PlcTestConfig>,
+) -> Result<Json<Snapshot>, ApiError> {
+    let cfg = input(body)?.normalized().map_err(config_error)?;
+    engine.start(id, cfg).await.map(Json).map_err(control_error)
+}
+
+async fn stop_poll(
+    State(engine): State<Engine>,
+    Path(id): Path<String>,
+) -> Result<Json<Snapshot>, ApiError> {
+    engine.stop(&id).await.map(Json).map_err(control_error)
+}
+
+async fn poll_status(State(engine): State<Engine>) -> Json<Vec<Snapshot>> {
+    Json(engine.list().await)
+}
+
+fn build_router(engine: Engine) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -217,7 +228,11 @@ fn build_router() -> Router {
         .route("/api/config/load", post(handle_load_config))
         .route("/api/config/save", post(handle_save_config))
         .route("/api/plc/test-read", post(handle_test_read))
-        .route("/api/plc/test-write", post(handle_test_write));
+        .route("/api/plc/test-write", post(handle_test_write))
+        .route("/api/poll", get(poll_status))
+        .route("/api/poll/{id}/start", post(start_poll))
+        .route("/api/poll/{id}/stop", post(stop_poll))
+        .with_state(engine);
 
     let static_dir = PathBuf::from("frontend/dist");
     if static_dir.exists() {
@@ -227,15 +242,42 @@ fn build_router() -> Router {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt::init();
-
+async fn serve(
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    on_ready: impl FnOnce(),
+) -> std::io::Result<()> {
     let bind_addr =
         std::env::var("PLC_TESTER_BIND").unwrap_or_else(|_| "127.0.0.1:3001".to_string());
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!("PlcConnTester Rust 백엔드 시작: http://{bind_addr}");
 
-    axum::serve(listener, build_router()).await?;
-    Ok(())
+    let engine = Engine::default();
+    let (closing, closed) = tokio::sync::oneshot::channel::<()>();
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(listener, build_router(engine.clone())).with_graceful_shutdown(async {
+            let _ = closed.await;
+        }),
+    );
+    tokio::pin!(server);
+    on_ready();
+    tokio::select! {
+        result = &mut server => {
+            engine.shutdown().await;
+            result
+        },
+        () = shutdown => {
+            let _ = closing.send(());
+            engine.shutdown().await;
+            // Idle HTTP clients must not hold SCM in StopPending indefinitely.
+            match tokio::time::timeout(std::time::Duration::from_secs(3), server).await {
+                Ok(result) => result,
+                Err(_) => { tracing::warn!("HTTP 연결 정리 기한 만료"); Ok(()) }
+            }
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt::init();
+    service::entry()
 }

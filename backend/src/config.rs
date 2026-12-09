@@ -38,6 +38,10 @@ pub struct PlcTestConfig {
     pub unit_id: u8,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    #[serde(default = "default_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_seed")]
+    pub seed: u32,
     #[serde(default = "default_read_function")]
     pub read_function: ReadFunction,
     pub address: u16,
@@ -52,6 +56,12 @@ fn default_unit_id() -> u8 {
 }
 fn default_timeout_ms() -> u64 {
     2000
+}
+fn default_poll_interval_ms() -> u64 {
+    100
+}
+fn default_seed() -> u32 {
+    1
 }
 fn default_read_function() -> ReadFunction {
     ReadFunction::HoldingRegisters
@@ -176,6 +186,9 @@ impl PlcTestConfig {
             }
         }
         validate_timeout(cfg.timeout_ms)?;
+        if !(10..=60_000).contains(&cfg.poll_interval_ms) {
+            return Err(invalid("폴링 주기는 10~60000ms 범위여야 합니다."));
+        }
         if !(1..=125).contains(&cfg.count) {
             return Err(invalid("읽기 개수는 1~125 범위여야 합니다."));
         }
