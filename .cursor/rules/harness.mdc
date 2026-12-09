@@ -1,0 +1,33 @@
+---
+description: PlcConnTester 프로젝트의 하네스 엔지니어링(Harness Engineering) 에이전트 행동 규칙
+alwaysApply: true
+---
+
+# PlcConnTester 하네스 엔지니어링 행동 규칙
+
+본 프로젝트(`PlcConnTester`)에서 모든 설계·구현·수정 작업은 아래 4가지 원칙을 반드시 준수한다.
+
+## 1. Plan First (선 설계 후 구현)
+- 코드를 작성하거나 수정하기 전에 반드시 `sequential-thinking` MCP를 사용해 변경 범위, 영향 모듈, 데이터 흐름을 단계별로 먼저 정리한다.
+- 특히 PLC 통신 및 24/7 운영과 관련된 예외 상황을 사전에 점검한다:
+  - 통신 타임아웃, 연결 끊김·재접속 백오프, 만료된 요청의 지연 응답 폐기(`COMM-01~03`)
+  - 프레임/바이트 순서/데이터 파싱 오류, 설정 파일 원자적 저장 실패 및 `.bak` 복구
+  - 다중 PLC 격리(한 장비 장애가 다른 장비 폴링에 영향 없음) 및 단일 제어권(Lease) 충돌
+
+## 2. Context Memory (기억 동기화)
+- 주요 아키텍처 결정, 확정된 PLC 프로토콜 스펙(프레임 형식·주소 체계·타임아웃), 바이너리 WebSocket 레이아웃, 해결된 버그 패턴은 `memory` MCP에 기록해 세션이 바뀌어도 설계 일관성을 유지한다.
+- 새 작업을 시작할 때 관련 엔티티가 `memory`에 저장되어 있는지 먼저 확인하고, 기존 결정과 충돌하지 않도록 한다.
+
+## 3. Verify Loop (자가 검증 루프)
+- 코드를 작성하거나 수정한 직후 바로 완료 보고를 하지 않는다.
+- 변경 영역에 맞는 로컬 검증을 직접 실행해 **에러 0건**을 확인한 뒤에만 작업을 종료한다:
+  - **PLC 통신 기능 검증 (필수)**: PLC 통신 기능을 수정할 때는 반드시 `scripts/mock_plc_server.py` 가상 서버를 대상으로 연결/읽기/쓰기/타임아웃 테스트(`pytest`)를 통과해야 한다.
+  - **Rust 백엔드**: `cargo check`, `cargo test`, `cargo clippy` (프로덕션 경로 `unwrap`/`expect`/`panic`/`todo` 금지 준수)
+  - **Svelte 5 / TypeScript 프론트엔드**: 타입 검사(`svelte-check`), 빌드, 일반 UI에서 Tauri API 직접 import 금지(`IHostBridge` 경유) 확인
+  - **UI / 통합 검증**: 화면 동작 확인이 필요한 경우 `playwright` MCP 또는 통합 테스트로 렌더링 및 브라우저 콘솔 오류 0건을 확인
+- 검증이 실패하면 원인을 수정하고 통과할 때까지 검증 루프를 반복한다.
+
+## 4. No Hallucination (문서 기반 작성)
+- 통신 라이브러리, Rust/Tokio 크레이트, Svelte 5 runes, Tauri v2 API 등 외부 라이브러리·프레임워크 문법을 추측해 작성하지 않는다.
+- 코드 작성 전 `context7` MCP로 최신 공식 문서와 정확한 API 시그니처를 확인한 뒤 구현한다.
+- PLC 제조사별 프로토콜·연결 후보는 프로젝트 내 `PLC_REFERENCE.md`, `DEVELOPMENT_PLAN.md`, `ACCEPTANCE_CRITERIA.md`를 기준 문서로 삼는다.

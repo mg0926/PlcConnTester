@@ -1,0 +1,38 @@
+# Python 가상환경
+.venv/
+venv/
+env/
+.uv/
+
+# Python 캐시 및 테스트 산출물
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# PyInstaller / 빌드 산출물
+dist/
+build/
+*.spec
+*.egg-info/
+
+# 로그 파일
+*.log
+logs/
+
+# MCP 로컬 메모리 및 캐시 데이터 (단, .cursor/mcp.json은 유지)
+.cursor/*.db
+.cursor/*.sqlite*
+.cursor/memory*.json
+memory.json
+*.tmp
+*.bak
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+!.cursor/mcp.json
+!.cursor/rules/
