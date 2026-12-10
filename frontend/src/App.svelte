@@ -286,11 +286,41 @@
 </main>
 
 <style>
+  :global(:root) {
+    color-scheme: dark;
+    --bg-canvas: #0b1120;
+    --bg-surface: #131c31;
+    --bg-elevated: #1e293b;
+    --bg-input: #090f1d;
+    --border-subtle: #263449;
+    --border-strong: #475569;
+    --text-primary: #e2e8f0;
+    --text-muted: #94a3b8;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+  }
+  :global(html),
   :global(body) {
     margin: 0;
     font-family: 'Segoe UI', system-ui, sans-serif;
-    background: #0f172a;
-    color: #e2e8f0;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    color-scheme: dark;
+  }
+  :global(*::-webkit-scrollbar) {
+    width: 10px;
+    height: 10px;
+  }
+  :global(*::-webkit-scrollbar-track) {
+    background: var(--bg-canvas);
+  }
+  :global(*::-webkit-scrollbar-thumb) {
+    background: #334155;
+    border-radius: 999px;
+    border: 2px solid var(--bg-canvas);
+  }
+  :global(*::-webkit-scrollbar-thumb:hover) {
+    background: #475569;
   }
   :global(html.ops-restricted body) {
     user-select: none;
@@ -331,8 +361,8 @@
     font-size: 0.9rem;
   }
   .status-pill {
-    background: #1e293b;
-    border: 1px solid #334155;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     padding: 8px 12px;
     border-radius: 8px;
     font-size: 0.85rem;
@@ -345,8 +375,8 @@
     border-radius: 8px;
   }
   .card {
-    background: #1e293b;
-    border: 1px solid #334155;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     border-radius: 10px;
     padding: 16px;
     display: flex;
@@ -367,25 +397,39 @@
   }
   :global(input),
   :global(select) {
-    background: #0f172a;
+    background: var(--bg-input);
     color: #f8fafc;
-    border: 1px solid #475569;
+    border: 1px solid var(--border-strong);
     border-radius: 6px;
     padding: 7px 10px;
     font-size: 0.9rem;
+    color-scheme: dark;
+  }
+  :global(input:focus-visible),
+  :global(select:focus-visible),
+  :global(button:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
   :global(button) {
-    background: #334155;
+    background: #1e293b;
     color: #f8fafc;
-    border: 1px solid #475569;
+    border: 1px solid var(--border-strong);
     border-radius: 6px;
     padding: 8px 14px;
     cursor: pointer;
     font-weight: 600;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  :global(button:hover:not(:disabled)) {
+    background: #334155;
   }
   :global(button.primary) {
-    background: #2563eb;
-    border-color: #3b82f6;
+    background: var(--accent-hover);
+    border-color: var(--accent);
+  }
+  :global(button.primary:hover:not(:disabled)) {
+    background: #1d4ed8;
   }
   :global(button:disabled) {
     opacity: 0.5;
