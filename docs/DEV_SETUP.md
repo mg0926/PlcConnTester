@@ -157,10 +157,21 @@ Ethernet은 IP 리터럴과 1~65535 포트를 사용한다. `Serial`/`RS-232`는
 
 ### REST 제어 및 집계
 
+- `GET /api/health`: 백엔드 상태(`{status, service}`) 확인.
+- `POST /api/plc/test-read`, `POST /api/plc/test-write`: 단발성 읽기·Modbus FC06 쓰기 시험.
 - `POST /api/poll/{id}/start`: 본문은 `/api/config/validate`와 같은 프로필이다. 정규화·드라이버 검증 후 태스크를 시작하고 장비 스냅숏을 반환한다. `id`는 `[A-Za-z0-9_-]{1,64}`. 같은 ID/설정으로 재전송해도 태스크를 늘리지 않는다. 같은 ID의 다른 설정이 운전 중이면 `409`이고 기존 수집은 유지된다.
 - `POST /api/poll/{id}/stop`: 본문 없음. 소켓·백오프를 취소하고 태스크 종료 뒤 상태를 반환한다. 중지된 장비는 재조회·재중지할 수 있다. 미등록 ID는 `404`다. 중지 후 시작은 카운터·로그를 초기화한 새 운전 세션이다.
+- `POST /api/poll/{id}/reset`: 지정 장비의 오류·통계 상태를 초기화한다.
 - `GET /api/poll`: ID순 장비 목록. `last`는 최근 **완료된 시도**의 세 판정, 값, 오류 코드, 지연(ms), 송수신 프레임이다. `in_flight`이면 `request_id`는 아직 완료되지 않은 요청이다. `last_values`/`last_success_ms`(Unix epoch ms)는 실패·중지 시에도 마지막 성공 블록을 가리킨다. `running`/`phase`와 함께 해석해야 하며 중지 후 과거에 성립한 TCP를 현재 연결로 오해하면 안 된다.
 - 각 세션은 요청을 직렬화한다. 연결·송신·조각난 응답 전체에 **하나의 단조 시계 기한**을 적용하고, 만료 시 세션을 폐기한다. 장비 예외 응답은 재접속 사유가 아니며, 전송/프레임 오류에는 500 → 1000 → 3000ms(이후 3000ms)로 재시도한다. 유효 응답을 받으면 백오프 단계를 초기화한다.
-- 로그는 장비당 최근 64건만 유지한다. `logs_dropped`는 이번 운전에서 밀려난 건수다. 상태 조회는 PLC 폴링과 독립적이다. 바이너리 WebSocket과 단일 제어권은 3단계 범위다.
+- 로그는 장비당 최근 64건만 유지한다. `logs_dropped`는 이번 운전에서 밀려난 건수다. 상태 조회는 PLC 폴링과 독립적이다.
+
+## 8. 3단계 바이너리 WebSocket 스트리밍 및 단일 제어권(Lease) API
+
+- `GET /api/ws/stream?hz=10|30|60&queue_cap=<N>&client_id=<ID>`: 중앙 상태 집계의 최신 스냅샷을 8바이트 정렬 Little-Endian 바이너리 프레임(`PLCS` v1)으로 스트리밍한다. 초기·재접속 시 `FullSnapshot`을 최우선 송신하며, 유한 송신 큐가 가득 차면 오래된 텔레메트리를 폐기하고 `FullSnapshot`으로 승격한다.
+- `GET /api/stream/stats`: 활성 WebSocket 클라이언트 수, 큐 최대 점유량, 폐기 건수 등 스트림 통계를 반환한다.
+- `GET /api/lease`: 현재 단일 제어권(Lease) 소유자·만료 시각·에포크(`epoch`) 상태를 조회한다.
+- `POST /api/lease/acquire` / `renew` / `release` / `takeover`: 제어권 획득, 하트비트 갱신, 반납, 관리자 강제 인계를 처리한다.
+- 제어 요청(`test-write`, `poll/start`, `poll/stop`, `poll/reset`)은 `x-lease-token`, `x-client-id` 헤더로 백엔드에서 단일 제어권을 검증하며, 비소유·만료 요청은 실제 PLC 송신 전 `403` 또는 `423 Locked`로 차단된다.
 
 콘솔과 Windows SCM 실행 경계, 서비스 등록·시작·중지는 [Windows 서비스 운영](SERVICE.md)을 참조한다.

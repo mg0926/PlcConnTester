@@ -5,6 +5,8 @@
 관련 문서:
 - [PLC–PC 연결 참조표](PLC_REFERENCE.md)
 - [실행 계약 및 24/7 운영 인수 기준](ACCEPTANCE_CRITERIA.md)
+- [개발 환경 설정 및 디버깅 가이드](docs/DEV_SETUP.md)
+- [Windows 서비스 운영 가이드](docs/SERVICE.md)
 
 ## 기술 스택 (목표 아키텍처)
 

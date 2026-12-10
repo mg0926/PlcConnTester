@@ -46,9 +46,9 @@
 | **OPS-HOST** | 5단계 | **통과** | `backend/src/main.rs`(캐시 차단), `backend/src/service.rs`(Windows Service CLI), `src-tauri/src/sidecar.rs`(사이드카 자동 감지·기동·종료), `frontend/scripts/smoke-hosts.mjs`, `tests/test_stage5_ops_soak.py` |
 | **OPS-SOAK** | 5단계 | **통과** | `tests/test_stage5_ops_soak.py` (고빈도 60Hz·연속 알람 폭주·강제 단절/재연결 반복 메모리/핸들/큐/세션 누수 검증; 현장 장기 운전 시 `SOAK_DURATION_SEC` 확장 실행) |
 
-## 4. 구현 전 확정 항목 (운영 기준 반영 완료)
+## 4. 운영 기준 확정 항목 (반영 완료)
 
-| 대상 | 확정할 내용 |
+| 대상 | 확정 및 반영 내용 |
 |---|---|
 | 설정 스키마 | 장비별 주소 맵·자료형·주기·알람 정의, 버전 이행, 잘못된 설정 적용 시 이전 구성 유지 방식 |
 | MC 실기 대상 | 첫 대상 CPU·모듈·펌웨어, 프레임 종류(1E/3E/4E), 읽기 주소·블록 길이, 타임아웃 |
