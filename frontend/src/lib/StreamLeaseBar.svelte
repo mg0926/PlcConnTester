@@ -3,10 +3,11 @@
   import type { LeaseStore } from './leaseStore.svelte';
   import type { TelemetryStreamStore } from './streamStore.svelte';
 
-  let { stream, lease, locked = false }: {
+  let { stream, lease, locked = false, expertMode = false }: {
     stream: TelemetryStreamStore;
     lease: LeaseStore;
     locked?: boolean;
+    expertMode?: boolean;
   } = $props();
 
   const hzOptions: StreamHz[] = [10, 30, 60];
@@ -22,26 +23,31 @@
   };
 </script>
 
-<section class="bar" aria-label="실시간 스트림 및 제어권">
-  <div class="group">
-    <div class="title-row">
-      <span class={`badge ${stream.connectionState}`}>
-        {connLabels[stream.connectionState]}
-      </span>
-      <span class="meta">
-        협상 {stream.negotiatedHz}Hz · {stream.lastFrameType ? frameLabels[stream.lastFrameType] : '대기'} #{stream.lastSeq}
-        · 프레임 {stream.framesReceived}
-        · 큐 피크 {stream.queuePeak}/{stream.queueCapacity}
-        {#if stream.queueDropped > 0}
-          <strong class="warn">· 폐기 {stream.queueDropped}건</strong>
-        {/if}
-      </span>
-    </div>
-    <div class="controls" role="group" aria-label="스트리밍 주사율 선택">
-      <span class="label">주사율</span>
-      {#each hzOptions as option}
+<section class="stream-lease-strip" aria-label="실시간 스트림 및 제어권">
+  <div class="segment">
+    <span class={`led ${stream.connectionState}`} aria-hidden="true"></span>
+    <span
+      class={`status-tag ${stream.connectionState}`}
+      title="바이너리 WebSocket 실시간 스트림 상태"
+    >
+      {connLabels[stream.connectionState]}
+    </span>
+    <span class="meta mono">
+      협상 {stream.negotiatedHz}Hz
+      {#if expertMode}
+        · {stream.lastFrameType ? frameLabels[stream.lastFrameType] : '대기'} #{stream.lastSeq}
+        · Q {stream.queuePeak}/{stream.queueCapacity}
+      {/if}
+      {#if stream.queueDropped > 0}
+        <strong class="warn">· DROP {stream.queueDropped}</strong>
+      {/if}
+    </span>
+
+    <div class="btn-group" role="group" aria-label="스트리밍 주사율 선택">
+      {#each hzOptions as option (option)}
         <button
           type="button"
+          class="strip-btn mono"
           class:active={stream.hz === option}
           aria-pressed={stream.hz === option}
           disabled={locked}
@@ -50,125 +56,154 @@
           {option}Hz
         </button>
       {/each}
-      <button type="button" onclick={() => !locked && stream.requestSnapshot()} disabled={locked || stream.connectionState !== 'connected'}>
+      <button
+        type="button"
+        class="strip-btn"
+        onclick={() => !locked && stream.requestSnapshot()}
+        disabled={locked || stream.connectionState !== 'connected'}
+        title="FullSnapshot 전체 스냅샷 재동기화"
+      >
         FullSnapshot 재동기화
       </button>
     </div>
     {#if stream.lastError}
-      <div class="err" role="status">{stream.lastError}</div>
+      <span class="err" role="status">{stream.lastError}</span>
     {/if}
   </div>
 
-  <div class="group lease-group">
-    <div class="title-row">
+  <div class="divider" aria-hidden="true"></div>
+
+  <div class="segment">
+    {#if lease.isHolder}
+      <span class="led connected" aria-hidden="true"></span>
+      <span class="status-tag holder" title="Stream Lease: 현재 세션이 제어 권한을 보유 중입니다.">제어권 보유 중</span>
+      <span class="meta mono">
+        {Math.ceil((lease.status?.remaining_ms ?? 0) / 1000)}s
+        {#if expertMode}· E#{lease.status?.epoch ?? 0}{/if}
+      </span>
+    {:else if lease.heldByOther}
+      <span class="led disconnected" aria-hidden="true"></span>
+      <span class="status-tag locked" title="Stream Lease: 타 세션이 제어 권한을 점유 중입니다.">읽기 전용 · 타 세션 제어 중</span>
+      <span class="meta mono">{lease.status?.holder_name ?? lease.status?.holder_id}</span>
+    {:else}
+      <span class="led reconnecting" aria-hidden="true"></span>
+      <span class="status-tag readonly" title="Stream Lease: 제어 전 제어권을 획득해야 합니다.">읽기 전용 · 제어권 미할당</span>
+    {/if}
+
+    <div class="btn-group" role="group" aria-label="제어권 관리">
       {#if lease.isHolder}
-        <span class="badge holder">제어권 보유 중</span>
-        <span class="meta">
-          Epoch #{lease.status?.epoch ?? 0} · 본 세션 ({lease.clientId}) · 잔여 {Math.ceil((lease.status?.remaining_ms ?? 0) / 1000)}s
-        </span>
-      {:else if lease.heldByOther}
-        <span class="badge locked">읽기 전용 · 타 세션 제어 중</span>
-        <span class="meta">
-          보유자: {lease.status?.holder_name ?? lease.status?.holder_id} ({lease.status?.host_type ?? '-'}) · Epoch #{lease.status?.epoch ?? 0}
-        </span>
-      {:else}
-        <span class="badge readonly">읽기 전용 · 제어권 미할당</span>
-        <span class="meta">시작/중지/리셋/쓰기 수행 전 제어권을 획득하세요.</span>
-      {/if}
-    </div>
-    <div class="controls" role="group" aria-label="제어권 관리">
-      {#if lease.isHolder}
-        <button type="button" onclick={() => !locked && lease.release()} disabled={locked || lease.busy}>
+        <button type="button" class="strip-btn" onclick={() => !locked && lease.release()} disabled={locked || lease.busy}>
           제어권 반납
         </button>
       {:else if lease.heldByOther}
-        <button type="button" class="danger" onclick={() => !locked && lease.takeover()} disabled={locked || lease.busy}>
+        <button type="button" class="strip-btn danger" onclick={() => !locked && lease.takeover()} disabled={locked || lease.busy}>
           관리자 강제 인계
         </button>
       {:else}
-        <button type="button" class="primary" onclick={() => !locked && lease.acquire()} disabled={locked || lease.busy}>
+        <button type="button" class="strip-btn primary" onclick={() => !locked && lease.acquire()} disabled={locked || lease.busy}>
           제어권 획득
         </button>
       {/if}
     </div>
     {#if lease.error}
-      <div class="err" role="alert">{lease.error}</div>
+      <span class="err" role="alert">{lease.error}</span>
     {/if}
   </div>
 </section>
 
 <style>
-  .bar {
-    background: #1e293b;
-    border: 1px solid #334155;
-    border-radius: 10px;
-    padding: 12px 16px;
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-    gap: 14px;
-  }
-  .group {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .title-row {
+  .stream-lease-strip {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 4px 6px;
   }
-  .controls {
+  .segment {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
   }
-  .label {
-    color: #94a3b8;
-    font-size: 0.85rem;
-    font-weight: 600;
+  .divider {
+    width: 1px;
+    height: 18px;
+    background: var(--border-color);
+    flex-shrink: 0;
+  }
+  .led {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .led.connected {
+    background: var(--sig-green);
+  }
+  .led.connecting,
+  .led.reconnecting {
+    background: var(--sig-amber);
+  }
+  .led.disconnected {
+    background: var(--sig-red);
+  }
+  .status-tag {
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 2px 5px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-color);
+    white-space: nowrap;
+  }
+  .status-tag.connected,
+  .status-tag.holder {
+    background: var(--sig-green-bg);
+    color: var(--sig-green);
+    border-color: rgba(34, 197, 94, 0.45);
+  }
+  .status-tag.connecting,
+  .status-tag.reconnecting,
+  .status-tag.readonly {
+    background: var(--sig-amber-bg);
+    color: var(--sig-amber);
+    border-color: rgba(245, 158, 11, 0.45);
+  }
+  .status-tag.disconnected,
+  .status-tag.locked {
+    background: var(--sig-red-bg);
+    color: var(--sig-red);
+    border-color: rgba(239, 68, 68, 0.45);
   }
   .meta {
-    color: #cbd5e1;
-    font-size: 0.82rem;
+    color: var(--text-secondary);
+    font-size: 0.72rem;
+    white-space: nowrap;
   }
-  .badge {
-    display: inline-block;
-    padding: 3px 9px;
-    border-radius: 999px;
-    font-size: 0.78rem;
-    font-weight: 700;
+  .btn-group {
+    display: flex;
+    align-items: center;
+    gap: 3px;
   }
-  .badge.connected, .badge.holder {
-    background: #14532d;
-    color: #bbf7d0;
-    border: 1px solid #22c55e;
-  }
-  .badge.connecting, .badge.reconnecting, .badge.readonly {
-    background: #422006;
-    color: #fde68a;
-    border: 1px solid #eab308;
-  }
-  .badge.disconnected, .badge.locked {
-    background: #450a0a;
-    color: #fecaca;
-    border: 1px solid #ef4444;
+  .strip-btn {
+    min-height: 26px;
+    padding: 2px 5px;
+    font-size: 0.72rem;
+    white-space: nowrap;
   }
   button.active {
-    background: #2563eb;
-    border-color: #60a5fa;
+    background: var(--sig-cyan-bg);
+    border-color: var(--sig-cyan);
+    color: var(--sig-cyan);
   }
   button.danger {
-    background: #991b1b;
-    border-color: #ef4444;
+    background: rgba(239, 68, 68, 0.2);
+    border-color: var(--sig-red);
+    color: #fecaca;
   }
   .warn {
-    color: #fde68a;
+    color: var(--sig-amber);
   }
   .err {
-    color: #fecaca;
-    font-size: 0.82rem;
-    overflow-wrap: anywhere;
+    color: var(--sig-red);
+    font-size: 0.76rem;
   }
 </style>

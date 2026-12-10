@@ -34,7 +34,7 @@ async function fixtureStation() {
   };
 }
 
-export async function checkPolling({ page, url, catalog, directory, active, dialog, open, submit, field, select, expectedHttpErrors }) {
+export async function checkPolling({ page, url, catalog, directory, active, dialog, open, submit, field, select, switchTab, expectedHttpErrors }) {
   const station = await fixtureStation();
   try {
     const streamBar = page.getByRole('region', { name: '실시간 스트림 및 제어권' });
@@ -44,6 +44,11 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     const unit = key => panel.getByRole('article', { name: `장비 ${key}`, exact: true });
     const stop = key => unit(key).getByRole('button', { name: '폴링 중지' });
     const resetBtn = key => unit(key).getByRole('button', { name: '세션 리셋' });
+    const expertBtn = page.getByRole('button', { name: /^전문가 모드/ });
+    const setExpertMode = async enabled => {
+      const pressed = (await expertBtn.getAttribute('aria-pressed')) === 'true';
+      if (pressed !== enabled) await expertBtn.click();
+    };
     const post = async (endpoint, click, status = 200) => {
       const [response] = await Promise.all([
         page.waitForResponse(r => r.url() === `${url}/api/${endpoint}` && r.request().method() === 'POST'),
@@ -66,8 +71,10 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
 
     // 2. 제어권 미보유 시 쓰기·시작 비활성화 확인 -> 제어권 획득
     await streamBar.getByText('읽기 전용 · 제어권 미할당', { exact: true }).waitFor();
+    await switchTab('데이터 확인');
     assert.ok(await start.isDisabled());
 
+    await switchTab('연결 테스트');
     await open();
     await dialog.getByRole('button', { name: '새로 만들기' }).click();
     await field('spinbutton', 'TCP 포트').fill(`${station.port}`);
@@ -104,6 +111,7 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     await page.getByText(`읽은 값: [${sample.values.join(', ')}]`, { exact: true }).waitFor();
     assert.deepEqual((await read()).values, sample.values);
 
+    await switchTab('데이터 확인');
     for (const invalid of ['', 'a/b', '장비', 'a'.repeat(65)]) {
       await id.fill(invalid);
       assert.ok(await start.isDisabled(), `잘못된 ID: '${invalid}'`);
@@ -119,6 +127,7 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     assert.ok(alreadyRunning.successes > 0);
     assert.equal(await sim.count(), 1);
 
+    await switchTab('연결 테스트');
     await open();
     await select('읽기 영역').selectOption('coils');
     await select('제조사').selectOption('KEYENCE');
@@ -141,6 +150,9 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     assert.equal(mc.protocol, 'MC');
     assert.equal(await active.getByRole('button', { name: /레지스터 쓰기/ }).count(), 0);
     assert.deepEqual((await read()).values, [4660, 43981]);
+
+    await switchTab('데이터 확인');
+    await id.fill('sim_A-1');
     const conflict = await begin('sim_A-1', 409);
     await panel.getByRole('alert').filter({ hasText: conflict.error }).waitFor();
     await id.fill('mc-B');
@@ -149,7 +161,7 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     await wire.getByText('1. TCP 연결: 성공', { exact: true }).waitFor();
     await wire.getByText('2. 프로토콜 응답: 수신', { exact: true }).waitFor();
     await wire.getByText('3. 데이터 읽기: 성공', { exact: true }).waitFor();
-    await wire.getByText(/마지막 성공 값: \[4660, 43981\]/).waitFor();
+    await wire.locator('.values').getByText(/\[4660, 43981\]/).waitFor();
     await wire.getByText(/TCP 소켓: 활성/).waitFor();
     await wire.getByText('정상', { exact: true }).waitFor();
 
@@ -158,7 +170,7 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     await wire.getByText('2. 프로토콜 응답: 수신', { exact: true }).waitFor();
     assert.match(await wire.locator('.detail').innerText(), /소요 시간:\s*\d+ ms/);
     assert.match(await wire.locator('.detail').innerText(), /오류 코드:\s*0xC051/);
-    await wire.getByText(/마지막 성공 값: \[4660, 43981\]/).waitFor();
+    await wire.locator('.values').getByText(/\[4660, 43981\]/).waitFor();
     const lastSuccess = await wire.locator('.values time').getAttribute('datetime');
     station.setMode('silent');
     await wire.getByText(/TCP 소켓: 비활성 · 재연결 대기/).waitFor();
@@ -171,11 +183,13 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     const list = await (await fetch(`${url}/api/poll`)).json();
     assert.ok(list.find(item => item.id === 'sim_A-1').successes > alreadyRunning.successes);
 
-    // FullSnapshot 재동기화 버튼 및 세션 리셋 검증
+    // 전문가 모드 ON 전환 후 FullSnapshot 재동기화 · OPS-VIEW · OPS-TIER 검증
+    await setExpertMode(true);
     await streamBar.getByRole('button', { name: 'FullSnapshot 재동기화', exact: true }).click();
-    await streamBar.getByText(/FullSnapshot/).waitFor();
+    await streamBar.getByText(/FullSnapshot #\d+/).waitFor();
 
     // 4단계 OPS-VIEW: Canvas 2D 뷰포트, 노드 선택, 가상 스크롤 알람 표(10,000건 이상) 검증
+    await switchTab('한눈에 보기');
     const viewport = page.getByRole('region', { name: '설비 및 AGV 상태 뷰포트' });
     const canvasBox = await viewport.locator('canvas').boundingBox();
     assert.ok(canvasBox && canvasBox.width >= 240 && canvasBox.height >= 200, 'Canvas 2D 뷰포트가 정상 크기로 렌더링되어야 합니다.');
@@ -183,6 +197,7 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     const inspector = viewport.getByRole('complementary', { name: '선택 장비 상세 레지스터' });
     await inspector.getByText('4660', { exact: true }).waitFor();
 
+    await switchTab('알람 이력');
     const alarmSection = page.getByRole('region', { name: '실시간 알람 표' });
     await alarmSection.getByText(/0xC051|COMM_TIMEOUT|COMM_DISCONNECTED/).first().waitFor();
     await alarmSection.getByRole('button', { name: '+10,000건 부하 주입', exact: true }).click();
@@ -218,21 +233,27 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     await lockBar.getByRole('button', { name: '터치 잠금 활성화', exact: true }).click();
     await lockBar.getByText('터치 잠금 활성 · 조회 전용', { exact: true }).waitFor();
 
-    // 모든 제어 버튼 차단 확인
+    // 모든 제어 버튼 차단 확인 (상단 스트립 + 4개 탭 순회 검증)
     assert.ok(await page.getByRole('button', { name: '설정 열기', exact: true }).isDisabled());
-    assert.ok(await active.getByRole('button', { name: '1회 읽기 실행', exact: true }).isDisabled());
-    assert.ok(await start.isDisabled());
-    assert.ok(await stop('mc-B').isDisabled());
-    assert.ok(await resetBtn('mc-B').isDisabled());
     assert.ok(await streamBar.getByRole('button', { name: '제어권 반납', exact: true }).isDisabled());
     assert.ok(await tierBar.getByRole('button', { name: 'Ultra', exact: true }).isDisabled());
     assert.ok(await alarmSection.getByRole('button', { name: '+10,000건 부하 주입', exact: true }).isDisabled());
-
-    // 조회·모니터링 허용 확인 (뷰포트 확대/축소, 알람 필터/스크롤 잠금)
-    await viewport.getByRole('button', { name: '확대 (+)', exact: true }).click();
-    await viewport.getByRole('button', { name: '화면 맞춤', exact: true }).click();
+    // 조회·모니터링 허용 확인 (알람 필터)
     await alarmSection.getByRole('combobox', { name: '알람 심각도 필터' }).selectOption('warning');
     await alarmSection.getByRole('combobox', { name: '알람 심각도 필터' }).selectOption('all');
+
+    await switchTab('연결 테스트');
+    assert.ok(await active.getByRole('button', { name: '1회 읽기 실행', exact: true }).isDisabled());
+
+    await switchTab('한눈에 보기');
+    // 조회·모니터링 허용 확인 (뷰포트 확대/축소)
+    await viewport.getByRole('button', { name: '확대 (+)', exact: true }).click();
+    await viewport.getByRole('button', { name: '화면 맞춤', exact: true }).click();
+
+    await switchTab('데이터 확인');
+    assert.ok(await start.isDisabled());
+    assert.ok(await stop('mc-B').isDisabled());
+    assert.ok(await resetBtn('mc-B').isDisabled());
 
     // 잘못된 코드 거부 -> 올바른 기본 코드(2470) 해제 확인
     await lockBar.getByLabel('잠금 해제 코드').fill('0000');
@@ -245,7 +266,7 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     await lockBar.getByText('운전 제어 허용', { exact: true }).waitFor();
     assert.ok(await start.isEnabled());
 
-    // 2초 길게 누르기(Long-Press) 해제 확인: 0.4초 취소 시 잠금 유지, 2.2초 유지 시 해제
+    // 2초 길게 누르기(Long-Press) 해제 확인: 0.35초 취소 시 잠금 유지, 2.2초 유지 시 해제
     await lockBar.getByRole('button', { name: '터치 잠금 활성화', exact: true }).click();
     const holdBtn = lockBar.getByRole('button', { name: '2초 길게 눌러 잠금 해제', exact: true });
     await holdBtn.dispatchEvent('pointerdown');
@@ -257,6 +278,8 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     await page.waitForTimeout(2200);
     await lockBar.getByText('운전 제어 허용', { exact: true }).waitFor();
     assert.ok(await start.isEnabled());
+
+    await setExpertMode(false);
 
     station.setMode('values');
     await wire.getByText('3. 데이터 읽기: 성공', { exact: true }).waitFor();
@@ -281,6 +304,7 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     delete old.poll_interval_ms;
     const oldFile = join(directory, 'mc-stage-one.json');
     await writeFile(oldFile, JSON.stringify(old));
+    await switchTab('연결 테스트');
     await open();
     await field('textbox', '백엔드 파일 경로 (JSON / TOML)').fill(oldFile);
     const imported = (await submit('파일 열기', 'load')).config;
@@ -289,6 +313,7 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     assert.equal(imported.read_function, 'coils');
     await submit('적용', 'validate');
     await active.getByText(/MC 읽기를 사용하려면/).waitFor();
+    await switchTab('데이터 확인');
     assert.ok(await start.isDisabled());
     await open();
     await select('읽기 영역').selectOption('holding_registers');
@@ -314,6 +339,7 @@ export async function checkPolling({ page, url, catalog, directory, active, dial
     // Both rows survive a page reload via binary FullSnapshot; opening a new UI must never start devices.
     await page.reload();
     await streamBar.getByText('바이너리 스트림 연결됨', { exact: true }).waitFor();
+    await switchTab('데이터 확인');
     await sim.getByText(/TCP 소켓: 중지됨/).waitFor();
     await wire.getByText(/TCP 소켓: 중지됨/).waitFor();
   } finally {

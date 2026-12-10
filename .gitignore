@@ -26,6 +26,7 @@ src-tauri/webview2-fixed/
 # 로그 파일
 *.log
 logs/
+.playwright-mcp/
 
 # MCP 로컬 메모리 및 캐시 데이터 (단, .cursor/mcp.json은 유지)
 .cursor/*.db

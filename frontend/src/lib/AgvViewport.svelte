@@ -20,10 +20,9 @@
   let zoomPercent = $state(100);
 
   let selectedDevice = $derived(
-    selectedDeviceId ? stream.devices.find(d => d.id === selectedDeviceId) ?? null : null,
+    selectedDeviceId ? stream.devices.find((d) => d.id === selectedDeviceId) ?? null : null,
   );
 
-  // 렌더링 내부 상태 (RAF 루프에서 직접 사용, 불필요한 반응성 트리거 회피)
   let width = 800;
   let height = 340;
   let dpr = 1;
@@ -115,7 +114,6 @@
     }
   }
 
-  // ResizeObserver + 60fps Canvas 2D 렌더링 루프 (언마운트 시 완벽 정리, OPS-VIEW)
   $effect(() => {
     const container = containerEl;
     const canvas = canvasEl;
@@ -132,7 +130,7 @@
 
     const resize = (nextW: number, nextH: number) => {
       const w = Math.max(240, Math.floor(nextW));
-      const h = Math.max(220, Math.floor(nextH));
+      const h = Math.max(180, Math.floor(nextH));
       const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
       const changed = w !== width || h !== height || nextDpr !== dpr;
       width = w;
@@ -156,7 +154,7 @@
 
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(entries => {
+      observer = new ResizeObserver((entries) => {
         for (const entry of entries) {
           resize(entry.contentRect.width, entry.contentRect.height);
         }
@@ -218,19 +216,18 @@
   });
 </script>
 
-<section class="viewport-card" aria-label="설비 및 AGV 상태 뷰포트">
-  <div class="header-row">
-    <div>
-      <h2>Canvas 2D 설비 · AGV 상태 뷰포트</h2>
-      <p class="subtitle">
-        목표 {tier.profile.targetFps}fps · 실측 {tier.measuredFps}fps · 효과 {tier.profile.canvasEffects ? '활성' : '절전'}
-        · 장비 {stream.devices.length}대 · 배율 {zoomPercent}%
-      </p>
+<section class="viewport-panel" aria-label="설비 및 AGV 상태 뷰포트">
+  <div class="panel-header">
+    <div class="title-wrap">
+      <h2>설비 · AGV 실시간 뷰포트</h2>
+      <span class="subtitle mono">
+        {tier.profile.targetFps}fps / 실측 {tier.measuredFps}fps · 장비 {stream.devices.length}대 · {zoomPercent}%
+      </span>
     </div>
     <div class="controls" role="group" aria-label="뷰포트 확대 축소 제어">
-      <button type="button" onclick={() => adjustZoom(1.2)}>확대 (+)</button>
-      <button type="button" onclick={() => adjustZoom(0.83)}>축소 (-)</button>
-      <button type="button" onclick={resetView}>화면 맞춤</button>
+      <button type="button" class="tool-btn" onclick={() => adjustZoom(1.2)}>확대 (+)</button>
+      <button type="button" class="tool-btn" onclick={() => adjustZoom(0.83)}>축소 (-)</button>
+      <button type="button" class="tool-btn" onclick={resetView}>화면 맞춤</button>
     </div>
   </div>
 
@@ -248,26 +245,32 @@
     </div>
 
     <aside class="inspector" aria-label="선택 장비 상세 레지스터">
-      <h3>선택 노드 상세</h3>
+      <div class="inspector-head">
+        <h3>선택 노드 상세</h3>
+        {#if selectedDevice}
+          <button type="button" class="clear-btn" onclick={() => (selectedDeviceId = null)}>해제</button>
+        {/if}
+      </div>
+
       {#if selectedDevice}
-        <div class="kv"><span>장비 ID</span><strong>{selectedDevice.id}</strong></div>
+        <div class="kv"><span>장비 ID</span><strong class="mono">{selectedDevice.id}</strong></div>
         <div class="kv"><span>프로토콜</span><span>{selectedDevice.protocol}</span></div>
-        <div class="kv"><span>품질</span><strong>{selectedDevice.quality ?? 'init'}</strong></div>
-        <div class="kv"><span>성공 / 실패</span><span>{selectedDevice.successes} / {selectedDevice.failures}</span></div>
-        <div class="kv"><span>최근 지연</span><span>{selectedDevice.last?.elapsed_ms ?? 0} ms</span></div>
+        <div class="kv"><span>품질</span><strong class={`q-text ${selectedDevice.quality ?? 'init'}`}>{selectedDevice.quality ?? 'init'}</strong></div>
+        <div class="kv"><span>성공 / 실패</span><span class="mono">{selectedDevice.successes} / {selectedDevice.failures}</span></div>
+        <div class="kv"><span>최근 지연</span><span class="mono">{selectedDevice.last?.elapsed_ms ?? 0} ms</span></div>
         <div class="kv">
           <span>마지막 성공</span>
-          <span>
+          <span class="mono">
             {selectedDevice.last_success_ms
               ? new Date(selectedDevice.last_success_ms).toLocaleTimeString('ko-KR')
               : '-'}
           </span>
         </div>
 
-        <div class="reg-header">실시간 레지스터 값 ({selectedDevice.last_values.length}개)</div>
+        <div class="reg-header mono">실시간 레지스터 ({selectedDevice.last_values.length})</div>
         {#if selectedDevice.last_values.length > 0}
-          <div class="reg-list">
-            {#each Array.from(selectedDevice.last_values) as val, idx}
+          <div class="reg-list mono">
+            {#each Array.from(selectedDevice.last_values) as val, idx (idx)}
               <div class="reg-item">
                 <span class="reg-idx">R{idx}</span>
                 <span class="reg-dec">{val}</span>
@@ -279,15 +282,17 @@
           <p class="muted">수신된 레지스터 값이 없습니다.</p>
         {/if}
       {:else}
-        <p class="muted">캔버스에서 설비 노드나 AGV 차량을 클릭하면 상세 레지스터 값을 표시합니다.</p>
+        <p class="muted">캔버스에서 설비 노드 또는 AGV를 클릭해 상세 레지스터를 확인하세요.</p>
         {#if stream.devices.length > 0}
           <div class="quick-select">
-            <span class="muted">빠른 선택:</span>
-            {#each stream.devices as dev (dev.id)}
-              <button type="button" class="chip" onclick={() => (selectedDeviceId = dev.id)}>
-                {dev.id}
-              </button>
-            {/each}
+            <span class="muted">장비 바로 선택</span>
+            <div class="chip-grid">
+              {#each stream.devices as dev (dev.id)}
+                <button type="button" class="chip mono" onclick={() => (selectedDeviceId = dev.id)}>
+                  {dev.id}
+                </button>
+              {/each}
+            </div>
           </div>
         {/if}
       {/if}
@@ -296,60 +301,65 @@
 </section>
 
 <style>
-  .viewport-card {
-    background: #1e293b;
-    border: 1px solid #334155;
-    border-radius: 10px;
-    padding: 16px;
+  .viewport-panel {
+    flex: 1;
+    min-height: 0;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    overflow: hidden;
   }
-  .header-row {
+  .panel-header {
+    flex-shrink: 0;
+    background: var(--bg-header);
+    border-bottom: 1px solid var(--border-color);
+    padding: 6px 10px;
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
+  }
+  .title-wrap {
+    display: flex;
+    align-items: baseline;
     gap: 10px;
+    flex-wrap: wrap;
   }
   h2 {
     margin: 0;
-    font-size: 1.05rem;
-    color: #93c5fd;
-  }
-  h3 {
-    margin: 0 0 8px 0;
-    font-size: 0.92rem;
-    color: #93c5fd;
+    font-size: 0.9rem;
+    color: var(--text-primary);
   }
   .subtitle {
-    margin: 4px 0 0 0;
-    font-size: 0.82rem;
-    color: #94a3b8;
+    font-size: 0.76rem;
+    color: var(--text-secondary);
   }
   .controls {
     display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .tool-btn {
+    min-height: 28px;
+    padding: 3px 9px;
+    font-size: 0.76rem;
   }
   .viewport-grid {
+    flex: 1;
+    min-height: 0;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 260px;
-    gap: 12px;
-  }
-  @media (max-width: 860px) {
-    .viewport-grid {
-      grid-template-columns: 1fr;
-    }
+    grid-template-columns: minmax(0, 1fr) 280px;
+    overflow: hidden;
   }
   .canvas-wrap {
-    height: 340px;
-    min-height: 240px;
-    background: #090f1d;
-    border: 1px solid #334155;
-    border-radius: 8px;
-    overflow: hidden;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    background: var(--bg-chassis);
     position: relative;
+    overflow: hidden;
   }
   canvas {
     width: 100%;
@@ -362,73 +372,104 @@
     cursor: grabbing;
   }
   .inspector {
-    background: #0f172a;
-    border: 1px solid #334155;
-    border-radius: 8px;
-    padding: 12px;
+    min-height: 0;
+    background: var(--bg-subtle);
+    border-left: 1px solid var(--border-color);
+    padding: 10px;
     display: flex;
     flex-direction: column;
     gap: 6px;
-    font-size: 0.82rem;
-    max-height: 340px;
+    font-size: 0.8rem;
     overflow-y: auto;
+  }
+  .inspector-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border-color);
+  }
+  h3 {
+    margin: 0;
+    font-size: 0.84rem;
+    color: var(--sig-cyan);
+  }
+  .clear-btn {
+    min-height: 24px;
+    padding: 2px 7px;
+    font-size: 0.72rem;
   }
   .kv {
     display: flex;
     justify-content: space-between;
     gap: 8px;
-    border-bottom: 1px solid #1e293b;
+    border-bottom: 1px solid rgba(52, 64, 84, 0.5);
     padding-bottom: 4px;
-    color: #cbd5e1;
+    color: var(--text-primary);
   }
   .kv span:first-child {
-    color: #94a3b8;
+    color: var(--text-secondary);
+  }
+  .q-text.good {
+    color: var(--sig-green);
+  }
+  .q-text.disconnected_stale {
+    color: var(--sig-amber);
+  }
+  .q-text.device_error {
+    color: var(--sig-red);
   }
   .reg-header {
-    margin-top: 6px;
+    margin-top: 4px;
     font-weight: 700;
-    color: #93c5fd;
-    font-size: 0.8rem;
+    color: var(--sig-cyan);
+    font-size: 0.76rem;
   }
   .reg-list {
     display: flex;
     flex-direction: column;
     gap: 3px;
-    font-family: Consolas, monospace;
-    font-size: 0.78rem;
+    font-size: 0.76rem;
   }
   .reg-item {
     display: grid;
-    grid-template-columns: 44px 1fr auto;
+    grid-template-columns: 42px 1fr auto;
     gap: 6px;
-    padding: 3px 6px;
-    background: #1e293b;
-    border-radius: 4px;
+    padding: 4px 6px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
   }
   .reg-idx {
-    color: #94a3b8;
+    color: var(--text-muted);
   }
   .reg-dec {
-    color: #f8fafc;
-    font-weight: 600;
+    color: var(--text-primary);
+    font-weight: 700;
   }
   .reg-hex {
-    color: #38bdf8;
+    color: var(--sig-cyan);
   }
   .muted {
-    color: #94a3b8;
+    color: var(--text-secondary);
     margin: 0;
-    line-height: 1.45;
+    font-size: 0.78rem;
+    line-height: 1.4;
   }
   .quick-select {
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
     gap: 6px;
-    margin-top: 8px;
-    align-items: center;
+    margin-top: 6px;
+  }
+  .chip-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
   }
   .chip {
-    padding: 4px 8px;
+    min-height: 28px;
+    padding: 3px 8px;
     font-size: 0.76rem;
   }
 </style>

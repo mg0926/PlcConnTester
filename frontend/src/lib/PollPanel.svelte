@@ -18,7 +18,7 @@
   let actionError = $state('');
   let streamStale = $derived(stream.connectionState !== 'connected' || !stream.hasFullSnapshot);
   let canControl = $derived(lease.isHolder && !locked);
-  const reason = (e: unknown) => e instanceof Error ? e.message : String(e);
+  const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
   async function change(target: string, action: 'start' | 'stop' | 'reset') {
     if (locked || pending.includes(target)) return;
@@ -38,54 +38,175 @@
       const verb = action === 'start' ? '시작' : action === 'reset' ? '리셋' : '중지';
       actionError = `${target} ${verb} 실패: ${reason(e)}`;
     } finally {
-      pending = pending.filter(value => value !== target);
+      pending = pending.filter((value) => value !== target);
     }
   }
 </script>
 
-<section aria-label="장비 폴링">
-  <h2>장비별 폴링 (바이너리 실시간 스트림)</h2>
-  <p>활성 설정으로 장비를 시작합니다. 설정 창을 바꿔도 실행 중인 장비의 설정은 바뀌지 않으며, 제어는 단일 제어권 보유 세션에서만 허용됩니다.</p>
-  <div class="controls">
-    <label>장비 ID <input type="text" bind:value={id} disabled={locked} aria-describedby="id-hint" aria-invalid={!validId} /></label>
-    <button
-      class="primary"
-      disabled={!validId || !config || !canRead(config) || !canControl || pending.includes(id)}
-      onclick={() => change(id, 'start')}
-    >
-      폴링 시작
-    </button>
-    <span id="id-hint">영문, 숫자, - 또는 _ (1~64자)</span>
-    {#if locked}
-      <span class="readonly-hint">터치 잠금 활성 · 조회 전용</span>
-    {:else if !lease.isHolder}
-      <span class="readonly-hint">제어권 획득 후 시작/중지/리셋 가능</span>
-    {/if}
-  </div>
-  {#if actionError}<div role="alert">{actionError}</div>{/if}
-  {#if streamStale && stream.framesReceived > 0}
-    <div role="status" class="stale">바이너리 스트림 재연결 중 · 표시된 기록은 마지막 수신 스냅샷입니다.</div>
+<section class="poll-panel" aria-label="장비 폴링">
+  <header class="poll-toolbar">
+    <div class="title-block">
+      <h2>실시간 데이터 확인 (장비 폴링)</h2>
+      <span class="hint mono">등록 {stream.devices.length}대</span>
+    </div>
+
+    <div class="controls">
+      <label class="id-field">
+        <span>장비 ID</span>
+        <input
+          type="text"
+          class="mono"
+          bind:value={id}
+          disabled={locked}
+          aria-describedby="id-hint"
+          aria-invalid={!validId}
+        />
+      </label>
+      <button
+        type="button"
+        class="primary start-btn"
+        disabled={!validId || !config || !canRead(config) || !canControl || pending.includes(id)}
+        onclick={() => change(id, 'start')}
+      >
+        폴링 시작
+      </button>
+      <span id="id-hint" class="hint">영문·숫자·-·_ (1~64자)</span>
+      {#if locked}
+        <span class="readonly-hint">터치 잠금 활성 · 조회 전용</span>
+      {:else if !lease.isHolder}
+        <span class="readonly-hint">제어권 획득 후 제어 가능</span>
+      {/if}
+    </div>
+  </header>
+
+  {#if actionError}
+    <div class="err-banner" role="alert">{actionError}</div>
   {/if}
-  {#each stream.devices as device (device.id)}
-    <PollDevice
-      {device}
-      stale={streamStale}
-      pending={pending.includes(device.id)}
-      {canControl}
-      onstop={target => change(target, 'stop')}
-      onreset={target => change(target, 'reset')}
-    />
-  {:else}
-    <p>{stream.hasFullSnapshot ? '등록된 폴링 장비가 없습니다.' : '실시간 바이너리 스냅샷을 수신하는 중입니다.'}</p>
-  {/each}
+  {#if streamStale && stream.framesReceived > 0}
+    <div role="status" class="stale-banner">
+      바이너리 스트림 재연결 중 · 표시된 기록은 마지막 수신 스냅샷입니다.
+    </div>
+  {/if}
+
+  <div class="device-scroll">
+    <div class="device-grid">
+      {#each stream.devices as device (device.id)}
+        <PollDevice
+          {device}
+          stale={streamStale}
+          pending={pending.includes(device.id)}
+          {canControl}
+          onstop={(target) => change(target, 'stop')}
+          onreset={(target) => change(target, 'reset')}
+        />
+      {:else}
+        <div class="empty-box">
+          {stream.hasFullSnapshot
+            ? '등록된 폴링 장비가 없습니다. 상단에서 장비 ID를 입력해 폴링을 시작하세요.'
+            : '실시간 바이너리 스냅샷을 수신하는 중입니다.'}
+        </div>
+      {/each}
+    </div>
+  </div>
 </section>
 
 <style>
-  section { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; display: grid; gap: .75rem; }
-  h2 { margin: 0; font-size: 1.05rem; color: #93c5fd; }
-  p, #id-hint { color: #cbd5e1; font-size: .88rem; margin: 0; }
-  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
-  input { max-width: 12rem; }
-  .stale, .readonly-hint { color: #fde68a; font-size: .85rem; overflow-wrap: anywhere; }
-  [role="alert"] { color: #fecaca; overflow-wrap: anywhere; }
+  .poll-panel {
+    flex: 1;
+    min-height: 0;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .poll-toolbar {
+    flex-shrink: 0;
+    background: var(--bg-header);
+    border-bottom: 1px solid var(--border-color);
+    padding: 8px 12px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }
+  .title-block {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  h2 {
+    margin: 0;
+    font-size: 0.92rem;
+    color: var(--text-primary);
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .id-field {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+  .id-field input {
+    width: 130px;
+  }
+  .start-btn {
+    min-height: 36px;
+    padding: 6px 14px;
+  }
+  .hint {
+    color: var(--text-muted);
+    font-size: 0.76rem;
+  }
+  .readonly-hint {
+    color: var(--sig-amber);
+    font-size: 0.78rem;
+    font-weight: 600;
+  }
+  .err-banner {
+    flex-shrink: 0;
+    padding: 6px 12px;
+    background: var(--sig-red-bg);
+    border-bottom: 1px solid var(--sig-red);
+    color: #fecaca;
+    font-size: 0.8rem;
+  }
+  .stale-banner {
+    flex-shrink: 0;
+    padding: 6px 12px;
+    background: var(--sig-amber-bg);
+    border-bottom: 1px solid var(--sig-amber);
+    color: #fde68a;
+    font-size: 0.8rem;
+  }
+  .device-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px;
+  }
+  .device-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(460px, 1fr));
+    gap: 10px;
+  }
+  .empty-box {
+    grid-column: 1 / -1;
+    padding: 32px 16px;
+    text-align: center;
+    color: var(--text-secondary);
+    background: var(--bg-subtle);
+    border: 1px dashed var(--border-color);
+    border-radius: var(--radius-sm);
+    font-size: 0.85rem;
+  }
 </style>

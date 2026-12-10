@@ -96,22 +96,22 @@ export function renderStaticBackground(
 ): void {
   ctx.save();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#090f1d';
+  ctx.fillStyle = '#12161c';
   ctx.fillRect(0, 0, width, height);
 
   ctx.translate(cam.panX, cam.panY);
   ctx.scale(cam.scale, cam.scale);
 
   // 공장 플로어 영역
-  ctx.fillStyle = '#0f172a';
-  ctx.strokeStyle = '#1e293b';
+  ctx.fillStyle = '#1b212b';
+  ctx.strokeStyle = '#344054';
   ctx.lineWidth = 2;
   ctx.fillRect(16, 16, WORLD_WIDTH - 32, WORLD_HEIGHT - 32);
   ctx.strokeRect(16, 16, WORLD_WIDTH - 32, WORLD_HEIGHT - 32);
 
   // 그리드
   if (showGrid) {
-    ctx.strokeStyle = 'rgba(51, 65, 85, 0.35)';
+    ctx.strokeStyle = 'rgba(52, 64, 84, 0.45)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let x = 40; x < WORLD_WIDTH - 20; x += 40) {
@@ -126,28 +126,28 @@ export function renderStaticBackground(
   }
 
   // 중앙 제어 존 표식
-  ctx.fillStyle = 'rgba(30, 41, 59, 0.45)';
-  ctx.strokeStyle = '#334155';
+  ctx.fillStyle = 'rgba(34, 42, 54, 0.72)';
+  ctx.strokeStyle = '#344054';
   ctx.lineWidth = 1.5;
   ctx.fillRect(280, 165, 400, 90);
   ctx.strokeRect(280, 165, 400, 90);
 
-  ctx.fillStyle = '#64748b';
+  ctx.fillStyle = '#98a2b3';
   ctx.font = '600 13px "Segoe UI", sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText('AGV 폐루프 주행 라인 · 실시간 PLC 상태 매핑 뷰포트', WORLD_WIDTH / 2, 202);
   ctx.font = '11px Consolas, monospace';
-  ctx.fillStyle = '#475569';
+  ctx.fillStyle = '#667085';
   ctx.fillText('드래그: 이동 · 휠: 확대/축소 · 노드 클릭: 레지스터 상세', WORLD_WIDTH / 2, 224);
 
   // AGV 주행 레일(외선/내선)
-  ctx.strokeStyle = '#334155';
+  ctx.strokeStyle = '#344054';
   ctx.lineWidth = 18;
   ctx.lineJoin = 'round';
   ctx.strokeRect(TRACK_LEFT, TRACK_TOP, TRACK_W, TRACK_H);
 
-  ctx.strokeStyle = '#1e293b';
+  ctx.strokeStyle = '#222a36';
   ctx.lineWidth = 12;
   ctx.strokeRect(TRACK_LEFT, TRACK_TOP, TRACK_W, TRACK_H);
 

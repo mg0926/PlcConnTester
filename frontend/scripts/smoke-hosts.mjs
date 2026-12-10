@@ -45,6 +45,12 @@ async function checkBrowser(page, url, catalog, directory) {
     assert.equal(res.headers.get('expires'), '0', `${endpoint} Expires`);
   }
 
+  const nav = page.getByRole('navigation', { name: '주요 화면 탭' });
+  const switchTab = async label => {
+    await nav.getByRole('button', { name: new RegExp(label) }).click();
+  };
+  await switchTab('연결 테스트');
+
   const active = page.locator('section[aria-label="활성 설정"]');
   const original = await active.textContent();
   const dialog = page.getByRole('dialog', { name: 'PLC 연결 설정' });
@@ -54,9 +60,15 @@ async function checkBrowser(page, url, catalog, directory) {
   const name = field('textbox', '프로필 이름');
   const path = field('textbox', '백엔드 파일 경로 (JSON / TOML)');
   const port = field('spinbutton', 'TCP 포트');
-  const open = async () => {
+  const open = async (expandAdvanced = true) => {
     await page.getByRole('button', { name: '설정 열기' }).click();
     await dialog.waitFor();
+    if (expandAdvanced) {
+      const advanced = dialog.locator('details.advanced-section');
+      if (!(await advanced.evaluate(el => el.open))) {
+        await advanced.locator('summary').click();
+      }
+    }
   };
   const closed = () => page.locator('dialog').waitFor({ state: 'detached' });
   async function submit(action, endpoint, success = true) {
@@ -188,7 +200,7 @@ async function checkBrowser(page, url, catalog, directory) {
   assert.ok((await active.textContent()).includes('COM7 / 19200'));
   assert.equal(await active.getByRole('button', { name: '1회 읽기 실행' }).count(), 0);
   assert.equal(await active.getByRole('button', { name: /레지스터 쓰기/ }).count(), 0);
-  await checkPolling({ page, url, catalog, directory, active, dialog, open, submit, field, select, expectedHttpErrors });
+  await checkPolling({ page, url, catalog, directory, active, dialog, open, submit, field, select, switchTab, expectedHttpErrors });
   // Chromium may log deliberately failed HTTP responses. Match each tested URL/status only;
   // runtime errors, warnings, and other failed resources still fail the test.
   for (const { url: failed, status } of expectedHttpErrors) {

@@ -42,35 +42,28 @@
   }
 </script>
 
-<section class="lock-bar" class:locked={touchLock.locked} aria-label="현장 터치 잠금 제어">
-  <div class="top-row">
-    <div class="status-group">
-      <span class={`badge ${touchLock.locked ? 'is-locked' : 'is-open'}`}>
-        {touchLock.locked ? '터치 잠금 활성 · 조회 전용' : '운전 제어 허용'}
-      </span>
-      <span class="desc">
-        {#if touchLock.locked}
-          뷰포트 줌/팬·알람 스크롤 조회만 허용되며 모든 제어·쓰기·설정 버튼이 차단되었습니다.
-        {:else}
-          현장 터치 패널 오조작 방지를 위해 잠금 모드를 켤 수 있습니다. (해제: 2초 길게 누르기 또는 해제 코드)
-        {/if}
-      </span>
-    </div>
+<section class="lock-module" class:locked={touchLock.locked} aria-label="현장 터치 잠금 제어">
+  <div class="inline-row">
+    <span class={`led ${touchLock.locked ? 'amber' : 'green'}`} aria-hidden="true"></span>
+    <span
+      class={`status-tag ${touchLock.locked ? 'is-locked' : 'is-open'}`}
+      title="Touch Lock: 현장 터치 패널 오조작 방지를 위해 제어·쓰기·설정 버튼을 잠급니다."
+    >
+      {touchLock.locked ? '터치 잠금 활성 · 조회 전용' : '운전 제어 허용'}
+    </span>
 
-    <div class="actions">
-      {#if !touchLock.locked}
-        <button type="button" class="warn-btn" onclick={() => touchLock.lock()}>
-          터치 잠금 활성화
-        </button>
-        <button type="button" onclick={() => (showCodeEditor = !showCodeEditor)}>
-          {showCodeEditor ? '코드 설정 닫기' : '해제 코드 설정'}
-        </button>
-      {/if}
-    </div>
+    {#if !touchLock.locked}
+      <button type="button" class="strip-btn warn-btn" onclick={() => touchLock.lock()}>
+        터치 잠금 활성화
+      </button>
+      <button type="button" class="strip-btn" onclick={() => (showCodeEditor = !showCodeEditor)}>
+        {showCodeEditor ? '코드 설정 닫기' : '해제 코드 설정'}
+      </button>
+    {/if}
   </div>
 
   {#if touchLock.locked}
-    <div class="unlock-panel">
+    <div class="overlay-bar" role="group" aria-label="터치 잠금 해제 패널">
       <div class="hold-box">
         <button
           type="button"
@@ -84,7 +77,7 @@
           onkeyup={handleHoldKeyUp}
         >
           <span class="hold-fill" style={`width: ${holdPercent}%;`}></span>
-          <span class="hold-label">
+          <span class="hold-label mono">
             {#if touchLock.holding}
               잠금 해제 중... {holdRemainingSec}초 남음 ({holdPercent}%)
             {:else}
@@ -105,13 +98,17 @@
             bind:value={codeInput}
           />
         </label>
-        <button type="submit" class="primary">코드로 해제</button>
+        <button type="submit" class="primary unlock-btn">코드로 해제</button>
       </form>
+
+      {#if touchLock.lastError}
+        <div class="err" role="alert">{touchLock.lastError}</div>
+      {/if}
     </div>
   {:else if showCodeEditor}
     <form class="code-editor" onsubmit={handleUpdateCode}>
       <label class="code-field">
-        <span>새 해제 코드 (4~12자 영문/숫자, 기본 {touchLock.defaultCodeHint})</span>
+        <span>새 해제 코드 (4~12자, 기본 {touchLock.defaultCodeHint})</span>
         <input
           type="password"
           aria-label="새 해제 코드"
@@ -124,7 +121,7 @@
     </form>
   {/if}
 
-  {#if touchLock.lastError}
+  {#if !touchLock.locked && touchLock.lastError}
     <div class="err" role="alert">{touchLock.lastError}</div>
   {:else if touchLock.lastNotice}
     <div class="notice" role="status">{touchLock.lastNotice}</div>
@@ -132,83 +129,89 @@
 </section>
 
 <style>
-  .lock-bar {
-    background: #1e293b;
-    border: 1px solid #334155;
-    border-radius: 10px;
-    padding: 12px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .lock-bar.locked {
-    border-color: #f59e0b;
-    background: #1f1b16;
-  }
-  .top-row {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    align-items: center;
-    gap: 10px;
-  }
-  .status-group {
+  .lock-module {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 5px;
   }
-  .badge {
-    display: inline-block;
-    padding: 3px 9px;
-    border-radius: 999px;
-    font-size: 0.78rem;
+  .inline-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: nowrap;
+  }
+  .led {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .led.green {
+    background: var(--sig-green);
+  }
+  .led.amber {
+    background: var(--sig-amber);
+  }
+  .status-tag {
+    font-size: 0.72rem;
     font-weight: 700;
+    padding: 2px 5px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-color);
+    white-space: nowrap;
   }
-  .badge.is-open {
-    background: #14532d;
-    color: #bbf7d0;
-    border: 1px solid #22c55e;
+  .status-tag.is-open {
+    background: var(--sig-green-bg);
+    color: var(--sig-green);
+    border-color: rgba(34, 197, 94, 0.45);
   }
-  .badge.is-locked {
-    background: #78350f;
-    color: #fef3c7;
-    border: 1px solid #f59e0b;
+  .status-tag.is-locked {
+    background: var(--sig-amber-bg);
+    color: var(--sig-amber);
+    border-color: var(--sig-amber);
   }
-  .desc {
-    color: #cbd5e1;
-    font-size: 0.82rem;
-  }
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
+  .strip-btn {
+    min-height: 26px;
+    padding: 2px 6px;
+    font-size: 0.72rem;
+    white-space: nowrap;
   }
   .warn-btn {
-    background: #b45309;
-    border-color: #f59e0b;
-    color: #fffbeb;
+    background: rgba(245, 158, 11, 0.2);
+    border-color: var(--sig-amber);
+    color: #fde68a;
   }
-  .unlock-panel {
+  .warn-btn:hover:not(:disabled) {
+    background: rgba(245, 158, 11, 0.34);
+  }
+  .overlay-bar {
+    position: fixed;
+    top: 52px;
+    left: 0;
+    right: 0;
+    z-index: 40;
+    background: #1f1a10;
+    border-bottom: 2px solid var(--sig-amber);
+    padding: 8px 14px;
     display: flex;
     flex-wrap: wrap;
-    align-items: flex-end;
+    align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding-top: 4px;
-    border-top: 1px solid #451a03;
+    gap: 10px;
   }
   .hold-box {
     flex: 1 1 260px;
+    max-width: 420px;
   }
   .hold-btn {
     position: relative;
     overflow: hidden;
     width: 100%;
-    min-height: 44px;
-    background: #292524;
-    border: 1px solid #f59e0b;
-    color: #fef3c7;
+    min-height: var(--touch-min);
+    background: var(--bg-input);
+    border: 2px solid var(--sig-amber);
+    color: #fde68a;
     touch-action: manipulation;
     user-select: none;
   }
@@ -217,7 +220,7 @@
     top: 0;
     left: 0;
     bottom: 0;
-    background: rgba(245, 158, 11, 0.45);
+    background: rgba(245, 158, 11, 0.35);
     pointer-events: none;
     transition: width 40ms linear;
   }
@@ -229,25 +232,30 @@
   .code-editor {
     display: flex;
     flex-wrap: wrap;
-    align-items: flex-end;
-    gap: 8px;
+    align-items: center;
+    gap: 6px;
   }
   .code-field {
     display: flex;
-    flex-direction: column;
-    gap: 3px;
+    align-items: center;
+    gap: 6px;
     font-size: 0.78rem;
-    color: #cbd5e1;
+    color: var(--text-secondary);
   }
   .code-field input {
-    width: 150px;
+    width: 130px;
+    min-height: 36px;
+  }
+  .unlock-btn {
+    min-height: var(--touch-min);
   }
   .err {
-    color: #fecaca;
-    font-size: 0.82rem;
+    color: var(--sig-red);
+    font-size: 0.78rem;
+    font-weight: 600;
   }
   .notice {
-    color: #fde68a;
-    font-size: 0.82rem;
+    color: var(--sig-amber);
+    font-size: 0.76rem;
   }
 </style>
